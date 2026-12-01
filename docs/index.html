@@ -1718,11 +1718,15 @@
         <div style="font-size:11px; color:var(--text-muted); line-height:1.4;">
           Auto-rewrites GitHub (<code>/blob/</code>, <code>/raw/</code>), Gist, GitLab, Zenodo, and HuggingFace links to their CORS-enabled raw endpoints. Other HTTPS hosts must send <code>Access-Control-Allow-Origin</code> headers.
         </div>
+        <label id="streamCorsRelayOptInWrap" class="toggle-chip" style="font-family:var(--font-sans); font-weight:500; font-size:11.5px; color:var(--text-secondary);">
+          <input type="checkbox" id="chkAllowCorsRelay" onchange="saveAllowCorsRelay(this.checked)" />
+          <span>Allow opt-in CORS relay fallback if direct fetch is blocked (public URLs only)</span>
+        </label>
         <details id="streamProxyDetails" style="font-size:11.5px; color:var(--text-secondary); border:1px solid var(--border-hairline); border-radius:6px; padding:6px 8px; background:var(--bg-canvas);">
-          <summary style="cursor:pointer; font-weight:600; color:var(--text-secondary);">Optional: Custom CORS proxy prefix (for non-CORS hosts)</summary>
+          <summary style="cursor:pointer; font-weight:600; color:var(--text-secondary);">CORS relay endpoint (Cloudflare Worker / custom proxy)</summary>
           <div style="display:flex; flex-direction:column; gap:5px; margin-top:6px;">
-            <input type="url" id="streamCorsProxyInput" class="clean-input" placeholder="https://your-cors-worker.example.workers.dev/?url={url}" oninput="saveStreamCorsProxy(this.value)" />
-            <span style="font-size:10.5px; color:var(--text-muted);">Used only if direct fetch is blocked by CORS. Public URLs only; saved locally in your browser.</span>
+            <input type="url" id="streamCorsProxyInput" class="clean-input" placeholder="https://bushwhacker-cors-relay.your-subdomain.workers.dev/?url={url}" oninput="saveStreamCorsProxy(this.value)" />
+            <span style="font-size:10.5px; color:var(--text-muted);">Deploy your own origin-locked relay from <code>workers/cors-relay/</code> (Cloudflare Workers free tier) or paste an endpoint above. Used only when direct fetch fails and opt-in is enabled; saved locally in your browser.</span>
           </div>
         </details>
       </div>
@@ -4947,14 +4951,39 @@
       await loadRawCohortText(txt, lbl);
     };
 
+    // Dedicated Cloudflare Worker CORS relay URL (deploy workers/cors-relay/ and set here)
+    const DEFAULT_CORS_RELAY_URL = '';
+
     let currentStreamTab = 'orthologs';
     let lastFailedRemoteUrl = '';
+    function getConfiguredCorsRelay() {
+      let custom = (document.getElementById('streamCorsProxyInput')?.value || '').trim();
+      if (!custom) {
+        try { custom = (localStorage.getItem('bushwhacker_cors_proxy') || '').trim(); } catch (_) {}
+      }
+      return custom || DEFAULT_CORS_RELAY_URL;
+    }
+    function isCorsRelayOptedIn() {
+      const chk = document.getElementById('chkAllowCorsRelay');
+      if (chk) return Boolean(chk.checked);
+      try { return localStorage.getItem('bushwhacker_allow_cors_relay') === '1'; } catch (_) { return false; }
+    }
+    window.saveAllowCorsRelay = checked => {
+      try { localStorage.setItem('bushwhacker_allow_cors_relay', checked ? '1' : '0'); } catch (_) {}
+    };
     window.saveStreamCorsProxy = val => {
+      const clean = (val || '').trim();
       try {
-        const clean = (val || '').trim();
         if (clean) localStorage.setItem('bushwhacker_cors_proxy', clean);
         else localStorage.removeItem('bushwhacker_cors_proxy');
       } catch (_) {}
+      if (clean) {
+        const chk = document.getElementById('chkAllowCorsRelay');
+        if (chk && !chk.checked) {
+          chk.checked = true;
+          saveAllowCorsRelay(true);
+        }
+      }
     };
     window.openStreamModal = () => {
       const stBox = document.getElementById('streamStatusBox');
@@ -4962,6 +4991,10 @@
       const proxyIn = document.getElementById('streamCorsProxyInput');
       if (proxyIn) {
         try { proxyIn.value = localStorage.getItem('bushwhacker_cors_proxy') || ''; } catch (_) {}
+      }
+      const chk = document.getElementById('chkAllowCorsRelay');
+      if (chk) {
+        try { chk.checked = localStorage.getItem('bushwhacker_allow_cors_relay') === '1'; } catch (_) { chk.checked = false; }
       }
       document.getElementById('streamModal')?.classList.add('open');
     };
@@ -5047,7 +5080,7 @@
       return { url, fileName: fileName || 'remote.fasta', rewritten: false };
     }
 
-    async function fetchRemoteWithCorsHandling(targetUrl, setStatus) {
+    async function fetchRemoteWithCorsHandling(targetUrl, setStatus, forceRelay = false) {
       try {
         const resp = await fetch(targetUrl, { mode: 'cors', credentials: 'omit' });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}${resp.statusText ? ' ' + resp.statusText : ''}`);
@@ -5057,30 +5090,36 @@
         const isNetworkOrCors = directErr instanceof TypeError || /failed to fetch|networkerror|load failed|cors/i.test(String(directErr?.message || directErr));
         if (!isNetworkOrCors) throw directErr;
 
-        let proxy = (document.getElementById('streamCorsProxyInput')?.value || '').trim();
-        if (!proxy) {
-          try { proxy = (localStorage.getItem('bushwhacker_cors_proxy') || '').trim(); } catch (_) {}
-        }
-        if (proxy) {
-          const proxiedUrl = buildProxiedUrl(proxy, targetUrl);
-          setStatus(`Direct fetch blocked by CORS; retrying via configured proxy…`);
+        const relay = getConfiguredCorsRelay();
+        const optedIn = forceRelay || isCorsRelayOptedIn();
+        if (relay && optedIn) {
+          const proxiedUrl = buildProxiedUrl(relay, targetUrl);
+          setStatus(`Direct fetch blocked by CORS; retrying via opt-in CORS relay…`);
           try {
             const pResp = await fetch(proxiedUrl, { mode: 'cors', credentials: 'omit' });
-            if (!pResp.ok) throw new Error(`Proxy returned HTTP ${pResp.status}${pResp.statusText ? ' ' + pResp.statusText : ''}`);
+            if (!pResp.ok) throw new Error(`CORS relay returned HTTP ${pResp.status}${pResp.statusText ? ' ' + pResp.statusText : ''}`);
             return pResp;
           } catch (proxyErr) {
-            const err = new Error(`Direct fetch and configured CORS proxy both failed (${proxyErr?.message || proxyErr}).`);
+            const err = new Error(`Direct fetch and CORS relay both failed (${proxyErr?.message || proxyErr}).`);
             err.isCorsError = true;
             err.targetUrl = targetUrl;
+            err.relayAvailable = false;
             throw err;
           }
         }
         const err = new Error(directErr?.message || 'CORS blocked by remote server');
         err.isCorsError = true;
         err.targetUrl = targetUrl;
+        err.relayAvailable = Boolean(relay);
         throw err;
       }
     }
+
+    window.retryRemoteViaCorsRelay = async () => {
+      const chk = document.getElementById('chkAllowCorsRelay');
+      if (chk) { chk.checked = true; saveAllowCorsRelay(true); }
+      await executeDatasourceStream();
+    };
 
     window.copyRemoteCurlCommand = () => {
       if (!lastFailedRemoteUrl) return;
@@ -5090,10 +5129,13 @@
       showToast('Copied curl command to clipboard');
     };
 
-    function renderCorsErrorDiagnostic(stBox, targetUrl, errMsg) {
+    function renderCorsErrorDiagnostic(stBox, targetUrl, errMsg, relayAvailable = false) {
       lastFailedRemoteUrl = targetUrl;
       let originLabel = targetUrl;
       try { originLabel = new URL(targetUrl).origin; } catch (_) {}
+      const retryBtn = relayAvailable
+        ? `<button type="button" class="btn btn-xs btn-primary" onclick="retryRemoteViaCorsRelay()">Retry via Opt-In CORS Relay</button>`
+        : '';
       stBox.style.display = 'block';
       stBox.innerHTML = `
         <div style="color:var(--fail-ink); font-weight:700; margin-bottom:4px;">CORS Blocked by ${escapeHtml(originLabel)}</div>
@@ -5101,12 +5143,13 @@
           That HTTPS server did not send <code>Access-Control-Allow-Origin</code> headers, so your browser blocked direct cross-origin fetch from this static client-side app (${escapeHtml(errMsg)}).
         </div>
         <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:6px;">
-          <a class="btn btn-xs btn-primary" href="${escapeHtml(targetUrl)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Open / Download File ↗</a>
+          ${retryBtn}
+          <a class="btn btn-xs ${relayAvailable ? '' : 'btn-primary'}" href="${escapeHtml(targetUrl)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Open / Download File ↗</a>
           <button type="button" class="btn btn-xs" onclick="copyRemoteCurlCommand()">Copy curl | pbcopy</button>
           <button type="button" class="btn btn-xs" onclick="closeModal('streamModal'); openPasteModal();">Open Paste Modal</button>
         </div>
         <div style="font-family:var(--font-sans); font-size:10.5px; color:var(--text-muted);">
-          Tip: Download the file and drop it anywhere on this window, use a CORS-enabled host (GitHub, Gist, GitLab, Zenodo, HuggingFace), or configure your own CORS proxy above.
+          Tip: Download the file and drop it anywhere on this window, use a CORS-enabled host (GitHub, Gist, GitLab, Zenodo, HuggingFace), or configure your Cloudflare Worker relay (<code>workers/cors-relay/</code>) above.
         </div>`;
     }
 
@@ -5197,7 +5240,7 @@
         }
       } catch (e) {
         if (e && e.isCorsError && e.targetUrl) {
-          renderCorsErrorDiagnostic(stBox, e.targetUrl, e.message || 'CORS error');
+          renderCorsErrorDiagnostic(stBox, e.targetUrl, e.message || 'CORS error', Boolean(e.relayAvailable));
         } else {
           setStatus('Stream Error: ' + (e?.message || e));
         }
