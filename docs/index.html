@@ -1714,9 +1714,19 @@
         <textarea id="streamAccessionsTextarea" class="fasta-box" style="height:110px;" placeholder="NM_021034.3, NM_001198757.1, NM_025378.2"></textarea>
       </div>
       <div id="streamPanelUrl" style="display:none; flex-direction:column; gap:8px;">
-        <input type="url" id="streamRemoteUrlInput" class="clean-input" placeholder="https://raw.githubusercontent.com/.../alignment.fasta" />
+        <input type="url" id="streamRemoteUrlInput" class="clean-input" placeholder="https://raw.githubusercontent.com/.../alignment.fasta (GitHub, Gist, GitLab, Zenodo, HTTPS)" />
+        <div style="font-size:11px; color:var(--text-muted); line-height:1.4;">
+          Auto-rewrites GitHub (<code>/blob/</code>, <code>/raw/</code>), Gist, GitLab, Zenodo, and HuggingFace links to their CORS-enabled raw endpoints. Other HTTPS hosts must send <code>Access-Control-Allow-Origin</code> headers.
+        </div>
+        <details id="streamProxyDetails" style="font-size:11.5px; color:var(--text-secondary); border:1px solid var(--border-hairline); border-radius:6px; padding:6px 8px; background:var(--bg-canvas);">
+          <summary style="cursor:pointer; font-weight:600; color:var(--text-secondary);">Optional: Custom CORS proxy prefix (for non-CORS hosts)</summary>
+          <div style="display:flex; flex-direction:column; gap:5px; margin-top:6px;">
+            <input type="url" id="streamCorsProxyInput" class="clean-input" placeholder="https://your-cors-worker.example.workers.dev/?url={url}" oninput="saveStreamCorsProxy(this.value)" />
+            <span style="font-size:10.5px; color:var(--text-muted);">Used only if direct fetch is blocked by CORS. Public URLs only; saved locally in your browser.</span>
+          </div>
+        </details>
       </div>
-      <div id="streamStatusBox" class="mono" style="display:none; font-size:11.5px; padding:8px; background:var(--bg-subtle); border-radius:6px;"></div>
+      <div id="streamStatusBox" class="mono" style="display:none; font-size:11.5px; padding:8px 10px; background:var(--bg-subtle); border:1px solid var(--border-hairline); border-radius:6px; line-height:1.45;"></div>
       <div style="display:flex; justify-content:flex-end; gap:8px;">
         <button class="btn" onclick="closeModal('streamModal')">Cancel</button>
         <button id="btnExecuteStream" class="btn btn-primary" onclick="executeDatasourceStream()">↓ Fetch &amp; Induce</button>
@@ -4938,7 +4948,23 @@
     };
 
     let currentStreamTab = 'orthologs';
-    window.openStreamModal = () => { document.getElementById('streamStatusBox').style.display = 'none'; document.getElementById('streamModal')?.classList.add('open'); };
+    let lastFailedRemoteUrl = '';
+    window.saveStreamCorsProxy = val => {
+      try {
+        const clean = (val || '').trim();
+        if (clean) localStorage.setItem('bushwhacker_cors_proxy', clean);
+        else localStorage.removeItem('bushwhacker_cors_proxy');
+      } catch (_) {}
+    };
+    window.openStreamModal = () => {
+      const stBox = document.getElementById('streamStatusBox');
+      if (stBox) { stBox.style.display = 'none'; stBox.textContent = ''; }
+      const proxyIn = document.getElementById('streamCorsProxyInput');
+      if (proxyIn) {
+        try { proxyIn.value = localStorage.getItem('bushwhacker_cors_proxy') || ''; } catch (_) {}
+      }
+      document.getElementById('streamModal')?.classList.add('open');
+    };
     window.setStreamTab = tab => {
       currentStreamTab = tab;
       document.querySelectorAll('#streamTabPills .preset-btn').forEach(b => b.classList.toggle('active', b.getAttribute('data-stab') === tab));
@@ -4946,6 +4972,144 @@
       document.getElementById('streamPanelAccessions').style.display = tab === 'accessions' ? 'flex' : 'none';
       document.getElementById('streamPanelUrl').style.display = tab === 'url' ? 'flex' : 'none';
     };
+
+    function buildProxiedUrl(proxyPrefix, targetUrl) {
+      const p = (proxyPrefix || '').trim();
+      if (!p) return targetUrl;
+      if (p.includes('{url}')) return p.replace(/\{url\}/g, encodeURIComponent(targetUrl));
+      return p + encodeURIComponent(targetUrl);
+    }
+
+    async function normalizeRemoteCorsUrl(rawInput) {
+      const trimmed = (rawInput || '').trim().replace(/#.*$/, '');
+      if (!/^https?:\/\//i.test(trimmed)) {
+        throw new Error('Please enter a valid http:// or https:// URL.');
+      }
+      let url = trimmed;
+      let fileName = '';
+      try {
+        const parsed = new URL(trimmed);
+        fileName = decodeURIComponent((parsed.pathname.split('/').pop() || '').trim());
+      } catch (_) {}
+
+      // 1. GitHub web /blob/ or /raw/ -> CORS-enabled raw.githubusercontent.com
+      const gh = trimmed.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/(?:blob|raw)\/(.+?)(?:\?.*)?$/i);
+      if (gh) {
+        url = `https://raw.githubusercontent.com/${gh[1]}/${gh[2]}/${gh[3]}`;
+        fileName = decodeURIComponent(gh[3].split('/').pop() || 'github.fasta');
+        return { url, fileName, rewritten: true };
+      }
+
+      // 2. GitHub Gist /raw -> CORS-enabled gist.githubusercontent.com
+      const gistRaw = trimmed.match(/^https?:\/\/gist\.github\.com\/([^/]+)\/([0-9a-f]+)\/raw(?:\/(.*))?$/i);
+      if (gistRaw) {
+        url = `https://gist.githubusercontent.com/${gistRaw[1]}/${gistRaw[2]}/raw${gistRaw[3] ? '/' + gistRaw[3] : ''}`;
+        fileName = decodeURIComponent((gistRaw[3] ? gistRaw[3].split('/').pop() : '') || `gist_${gistRaw[2].slice(0, 8)}.fasta`);
+        return { url, fileName, rewritten: true };
+      }
+
+      // 3. GitHub Gist HTML page -> resolve first file via CORS-enabled api.github.com/gists/<id>
+      const gistPage = trimmed.match(/^https?:\/\/gist\.github\.com\/(?:[^/]+\/)?([0-9a-f]{8,})\/?(?:\?.*)?$/i);
+      if (gistPage) {
+        const apiResp = await fetch(`https://api.github.com/gists/${gistPage[1]}`, { mode: 'cors', credentials: 'omit' });
+        if (!apiResp.ok) throw new Error(`GitHub Gist API returned HTTP ${apiResp.status}`);
+        const gistJson = await apiResp.json();
+        const files = Object.values(gistJson?.files || {});
+        if (files.length > 0 && files[0].raw_url) {
+          return { url: files[0].raw_url, fileName: files[0].filename || `gist_${gistPage[1].slice(0, 8)}.fasta`, rewritten: true };
+        }
+      }
+
+      // 4. GitLab /-/blob/ or /-/raw/ -> CORS-enabled GitLab v4 raw file API
+      const gl = trimmed.match(/^https?:\/\/gitlab\.com\/(.+?)\/-\/(?:blob|raw)\/([^/]+)\/(.+?)(?:\?.*)?$/i);
+      if (gl) {
+        url = `https://gitlab.com/api/v4/projects/${encodeURIComponent(gl[1])}/repository/files/${encodeURIComponent(gl[3])}/raw?ref=${encodeURIComponent(gl[2])}`;
+        fileName = decodeURIComponent(gl[3].split('/').pop() || 'gitlab.fasta');
+        return { url, fileName, rewritten: true };
+      }
+
+      // 5. Zenodo /records/<id>/files/<name> -> CORS-enabled Zenodo API /content endpoint
+      const zen = trimmed.match(/^https?:\/\/zenodo\.org\/records?\/(\d+)\/files\/(.+?)(?:\?.*)?$/i);
+      if (zen) {
+        url = `https://zenodo.org/api/records/${zen[1]}/files/${zen[2]}/content`;
+        fileName = decodeURIComponent(zen[2].split('/').pop() || `zenodo_${zen[1]}.fasta`);
+        return { url, fileName, rewritten: true };
+      }
+
+      // 6. HuggingFace /blob/ -> CORS-enabled /resolve/
+      const hf = trimmed.match(/^https?:\/\/huggingface\.co\/((?:datasets\/|spaces\/)?[^/]+\/[^/]+)\/blob\/(.+?)(?:\?.*)?$/i);
+      if (hf) {
+        url = `https://huggingface.co/${hf[1]}/resolve/${hf[2]}`;
+        fileName = decodeURIComponent(hf[2].split('/').pop() || 'huggingface.fasta');
+        return { url, fileName, rewritten: true };
+      }
+
+      return { url, fileName: fileName || 'remote.fasta', rewritten: false };
+    }
+
+    async function fetchRemoteWithCorsHandling(targetUrl, setStatus) {
+      try {
+        const resp = await fetch(targetUrl, { mode: 'cors', credentials: 'omit' });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}${resp.statusText ? ' ' + resp.statusText : ''}`);
+        return resp;
+      } catch (directErr) {
+        // Distinguish HTTP status errors from browser CORS/network blocks (TypeError)
+        const isNetworkOrCors = directErr instanceof TypeError || /failed to fetch|networkerror|load failed|cors/i.test(String(directErr?.message || directErr));
+        if (!isNetworkOrCors) throw directErr;
+
+        let proxy = (document.getElementById('streamCorsProxyInput')?.value || '').trim();
+        if (!proxy) {
+          try { proxy = (localStorage.getItem('bushwhacker_cors_proxy') || '').trim(); } catch (_) {}
+        }
+        if (proxy) {
+          const proxiedUrl = buildProxiedUrl(proxy, targetUrl);
+          setStatus(`Direct fetch blocked by CORS; retrying via configured proxy…`);
+          try {
+            const pResp = await fetch(proxiedUrl, { mode: 'cors', credentials: 'omit' });
+            if (!pResp.ok) throw new Error(`Proxy returned HTTP ${pResp.status}${pResp.statusText ? ' ' + pResp.statusText : ''}`);
+            return pResp;
+          } catch (proxyErr) {
+            const err = new Error(`Direct fetch and configured CORS proxy both failed (${proxyErr?.message || proxyErr}).`);
+            err.isCorsError = true;
+            err.targetUrl = targetUrl;
+            throw err;
+          }
+        }
+        const err = new Error(directErr?.message || 'CORS blocked by remote server');
+        err.isCorsError = true;
+        err.targetUrl = targetUrl;
+        throw err;
+      }
+    }
+
+    window.copyRemoteCurlCommand = () => {
+      if (!lastFailedRemoteUrl) return;
+      const safeSingle = lastFailedRemoteUrl.replace(/'/g, "'\\''");
+      const cmd = `curl -fsSL '${safeSingle}' | pbcopy`;
+      navigator.clipboard?.writeText(cmd);
+      showToast('Copied curl command to clipboard');
+    };
+
+    function renderCorsErrorDiagnostic(stBox, targetUrl, errMsg) {
+      lastFailedRemoteUrl = targetUrl;
+      let originLabel = targetUrl;
+      try { originLabel = new URL(targetUrl).origin; } catch (_) {}
+      stBox.style.display = 'block';
+      stBox.innerHTML = `
+        <div style="color:var(--fail-ink); font-weight:700; margin-bottom:4px;">CORS Blocked by ${escapeHtml(originLabel)}</div>
+        <div style="font-family:var(--font-sans); font-size:11.5px; color:var(--text-secondary); margin-bottom:8px;">
+          That HTTPS server did not send <code>Access-Control-Allow-Origin</code> headers, so your browser blocked direct cross-origin fetch from this static client-side app (${escapeHtml(errMsg)}).
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:6px;">
+          <a class="btn btn-xs btn-primary" href="${escapeHtml(targetUrl)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Open / Download File ↗</a>
+          <button type="button" class="btn btn-xs" onclick="copyRemoteCurlCommand()">Copy curl | pbcopy</button>
+          <button type="button" class="btn btn-xs" onclick="closeModal('streamModal'); openPasteModal();">Open Paste Modal</button>
+        </div>
+        <div style="font-family:var(--font-sans); font-size:10.5px; color:var(--text-muted);">
+          Tip: Download the file and drop it anywhere on this window, use a CORS-enabled host (GitHub, Gist, GitLab, Zenodo, HuggingFace), or configure your own CORS proxy above.
+        </div>`;
+    }
+
     window.executeDatasourceStream = async () => {
       const stBox = document.getElementById('streamStatusBox');
       const setStatus = m => { stBox.style.display = 'block'; stBox.textContent = m; };
@@ -4956,34 +5120,88 @@
           const maxT = parseInt(document.getElementById('streamMaxTaxaSelect').value, 10) || 24;
           const rf = document.getElementById('chkStreamRefseqOnly').checked ? ' AND srcdb_refseq[PROP]' : '';
           setStatus(`Querying NCBI Entrez for ${gene} (${clade})...`);
-          const sResp = await fetch(`https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=nuccore&term=${encodeURIComponent(`${gene}[Gene Name] AND ${clade}[Organism] AND biomol_mrna[PROP]${rf}`)}&retmax=${maxT * 3}&retmode=json`);
+          const sResp = await fetch(`https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=nuccore&term=${encodeURIComponent(`${gene}[Gene Name] AND ${clade}[Organism] AND biomol_mrna[PROP]${rf}`)}&retmax=${maxT * 3}&retmode=json`, { mode: 'cors', credentials: 'omit' });
+          if (!sResp.ok) throw new Error(`NCBI esearch returned HTTP ${sResp.status}`);
           const ids = (await sResp.json())?.esearchresult?.idlist || [];
           if (ids.length < 3) throw new Error(`Only ${ids.length} NCBI hits found.`);
           setStatus(`Fetching ${Math.min(maxT, ids.length)} CDS FASTA records...`);
-          const fResp = await fetch(`https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=nuccore&id=${ids.slice(0, maxT).join(',')}&rettype=fasta_cds_na&retmode=text`);
+          const fResp = await fetch(`https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=nuccore&id=${ids.slice(0, maxT).join(',')}&rettype=fasta_cds_na&retmode=text`, { mode: 'cors', credentials: 'omit' });
+          if (!fResp.ok) throw new Error(`NCBI efetch returned HTTP ${fResp.status}`);
           const txt = await fResp.text();
+          const lbl = `ncbi_${gene}_${clade}.fasta`;
           closeModal('streamModal');
-          await loadRawCohortText(txt, `ncbi_${gene}_${clade}.fasta`);
+          customDataset = { shortName: lbl };
+          setCustomDatasetSelect(lbl);
+          await loadRawCohortText(txt, lbl);
         } else if (currentStreamTab === 'accessions') {
           const accs = document.getElementById('streamAccessionsTextarea').value.split(/[\s,;]+/).filter(Boolean);
+          if (accs.length === 0) throw new Error('Enter one or more accession IDs.');
           const repo = document.getElementById('streamRepoSelect').value;
           const url = repo === 'ena_fasta'
             ? `https://www.ebi.ac.uk/ena/browser/api/fasta/${encodeURIComponent(accs.join(','))}`
             : `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=nuccore&id=${encodeURIComponent(accs.join(','))}&rettype=${repo === 'ncbi_cds' ? 'fasta_cds_na' : 'fasta'}&retmode=text`;
           setStatus(`Fetching ${accs.length} accessions...`);
-          const txt = await (await fetch(url)).text();
+          const resp = await fetch(url, { mode: 'cors', credentials: 'omit' });
+          if (!resp.ok) throw new Error(`Repository returned HTTP ${resp.status}`);
+          const txt = await resp.text();
+          const lbl = `stream_${accs.length}_accs.fasta`;
           closeModal('streamModal');
-          await loadRawCohortText(txt, `stream_${accs.length}_accs.fasta`);
+          customDataset = { shortName: lbl };
+          setCustomDatasetSelect(lbl);
+          await loadRawCohortText(txt, lbl);
         } else {
-          let url = document.getElementById('streamRemoteUrlInput').value.trim();
-          const gh = url.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/(.+)$/i);
-          if (gh) url = `https://raw.githubusercontent.com/${gh[1]}/${gh[2]}/${gh[3]}`;
-          setStatus(`Fetching ${url}...`);
-          const txt = await (await fetch(url)).text();
+          const rawUrl = document.getElementById('streamRemoteUrlInput').value.trim();
+          const { url, fileName, rewritten } = await normalizeRemoteCorsUrl(rawUrl);
+          setStatus(rewritten ? `Fetching CORS raw endpoint: ${url}...` : `Fetching ${url}...`);
+          const resp = await fetchRemoteWithCorsHandling(url, setStatus);
+          if (fileName.toLowerCase().endsWith('.bwz')) {
+            const buf = await resp.arrayBuffer();
+            const res = await callWorker({ type: 'decompress_bwz', bytes: new Uint8Array(buf) });
+            const dec = JSON.parse(res.jsonStr);
+            const lbl = fileName.replace(/\.bwz$/i, '.fasta');
+            closeModal('streamModal');
+            customDataset = { shortName: fileName };
+            setCustomDatasetSelect(fileName);
+            await loadRawCohortText(dec.fasta, lbl);
+            return;
+          }
+          const txt = await resp.text();
+          if (fileName.toLowerCase().endsWith('.json') && /^\s*\{/.test(txt)) {
+            try {
+              const j = JSON.parse(txt);
+              if (j && j.fastaText) {
+                closeModal('streamModal');
+                customDataset = j;
+                setCustomDatasetSelect(j.title || fileName);
+                if (j.defaultParams) { defaultParams = { ...j.defaultParams, startingNewick: '' }; activeParams = { ...defaultParams }; syncRibbonControlsFromActiveParams(); }
+                await loadRawCohortText(j.fastaText, fileName);
+                return;
+              }
+              if (j && j.newick && j.n_taxa) {
+                closeModal('streamModal');
+                customDataset = { shortName: fileName };
+                setCustomDatasetSelect(fileName);
+                currentResult = j; currentResultJsonStr = txt;
+                buildTreeFromBushwhackerResult(j); buildUnifiedMatrixRecords(true); renderAllViews();
+                return;
+              }
+            } catch (_) {}
+          }
           closeModal('streamModal');
-          await loadRawCohortText(txt, url.split('/').pop() || 'remote.fasta');
+          customDataset = { shortName: fileName };
+          setCustomDatasetSelect(fileName);
+          defaultParams = { dataMode: 'auto', codingMode: 'auto', detectShunts: true, minShuntSites: 2, noMultPen: false, empiricalAlpha: false, pLocalFloor: 0.50, dedupTaxa: false, startingNewick: '' };
+          activeParams = { ...defaultParams };
+          syncRibbonControlsFromActiveParams();
+          await loadRawCohortText(txt, fileName);
         }
-      } catch (e) { setStatus('Stream Error: ' + (e?.message || e)); }
+      } catch (e) {
+        if (e && e.isCorsError && e.targetUrl) {
+          renderCorsErrorDiagnostic(stBox, e.targetUrl, e.message || 'CORS error');
+        } else {
+          setStatus('Stream Error: ' + (e?.message || e));
+        }
+      }
     };
 
     window.openHelpModal = () => document.getElementById('helpModal')?.classList.add('open');
