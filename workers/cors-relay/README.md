@@ -43,4 +43,24 @@ Set `DEFAULT_CORS_RELAY_URL` in `docs/index.html` to your deployed endpoint:
 const DEFAULT_CORS_RELAY_URL = 'https://bushwhacker-cors-relay.<your-subdomain>.workers.dev/?url={url}';
 ```
 
-Alternatively, any user can paste their own deployed Worker URL into **Fetch → 3. Remote URL → Optional: Custom CORS proxy prefix** (saved locally in `localStorage`).
+Alternatively, any user can paste their own deployed Worker URL into **Fetch → 3. Remote URL → CORS relay endpoint** (saved locally in `localStorage`).
+
+## Userspace Node.js / PM2 Deployment (e.g., `silverback`)
+
+`node-server.mjs` wraps `worker.js` with zero external npm dependencies on Node.js v20+:
+
+```bash
+pm2 start node-server.mjs --name bushwhacker-cors-relay \
+  --env production
+pm2 save
+```
+
+Configuration via environment variables:
+- `HOST` (default `127.0.0.1`)
+- `PORT` (default `8847`)
+- `ALLOWED_ORIGINS` (default `https://veg.github.io`)
+- `MAX_BYTES` (default `26214400`)
+- `TLS_CERT` / `TLS_KEY` (optional PEM paths for direct HTTPS)
+
+> **HTTPS Requirement:** Because `https://veg.github.io/bushwhacker/` is served over HTTPS, browsers block plain `http://` or self-signed TLS endpoints as Mixed Content. Expose `http://127.0.0.1:8847` over valid browser-trusted HTTPS via a reverse proxy (Apache/Nginx with a CA-signed cert) or a userspace Cloudflare Tunnel (`cloudflared`).
+
