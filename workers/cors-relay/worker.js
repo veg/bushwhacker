@@ -211,7 +211,9 @@ export async function handleRelayRequest(request, env = {}, fetchImpl = fetch) {
   if (ct) outHeaders.set('Content-Type', ct);
   const cd = upstream.headers.get('content-disposition');
   if (cd) outHeaders.set('Content-Disposition', cd);
-  if (contentLen > 0) outHeaders.set('Content-Length', String(contentLen));
+  // Do NOT forward upstream Content-Length: fetch() transparently decompresses
+  // gzip/br bodies while keeping the compressed Content-Length header, which
+  // would otherwise truncate the response body in Node/HTTP framing.
   outHeaders.set('Cache-Control', 'public, max-age=300');
 
   const body = request.method === 'HEAD' ? null : createSizeLimitedBody(upstream.body, maxBytes);

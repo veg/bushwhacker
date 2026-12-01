@@ -1720,13 +1720,13 @@
         </div>
         <label id="streamCorsRelayOptInWrap" class="toggle-chip" style="font-family:var(--font-sans); font-weight:500; font-size:11.5px; color:var(--text-secondary);">
           <input type="checkbox" id="chkAllowCorsRelay" onchange="saveAllowCorsRelay(this.checked)" />
-          <span>Allow opt-in CORS relay fallback if direct fetch is blocked (public URLs only)</span>
+          <span>Allow opt-in CORS relay fallback (<code>relay.slkp.info</code>) if direct fetch is blocked (public URLs only)</span>
         </label>
         <details id="streamProxyDetails" style="font-size:11.5px; color:var(--text-secondary); border:1px solid var(--border-hairline); border-radius:6px; padding:6px 8px; background:var(--bg-canvas);">
-          <summary style="cursor:pointer; font-weight:600; color:var(--text-secondary);">CORS relay endpoint (Cloudflare Worker / custom proxy)</summary>
+          <summary style="cursor:pointer; font-weight:600; color:var(--text-secondary);">CORS relay endpoint (default: relay.slkp.info)</summary>
           <div style="display:flex; flex-direction:column; gap:5px; margin-top:6px;">
-            <input type="url" id="streamCorsProxyInput" class="clean-input" placeholder="https://bushwhacker-cors-relay.your-subdomain.workers.dev/?url={url}" oninput="saveStreamCorsProxy(this.value)" />
-            <span style="font-size:10.5px; color:var(--text-muted);">Deploy your own origin-locked relay from <code>workers/cors-relay/</code> (Cloudflare Workers free tier) or paste an endpoint above. Used only when direct fetch fails and opt-in is enabled; saved locally in your browser.</span>
+            <input type="url" id="streamCorsProxyInput" class="clean-input" placeholder="https://relay.slkp.info/?url={url}" oninput="saveStreamCorsProxy(this.value)" />
+            <span style="font-size:10.5px; color:var(--text-muted);">Leave blank to use <code>https://relay.slkp.info/?url={url}</code>, or override with your own relay from <code>workers/cors-relay/</code>. Used only when direct fetch fails and opt-in is enabled.</span>
           </div>
         </details>
       </div>
@@ -4951,8 +4951,8 @@
       await loadRawCohortText(txt, lbl);
     };
 
-    // Dedicated Cloudflare Worker CORS relay URL (deploy workers/cors-relay/ and set here)
-    const DEFAULT_CORS_RELAY_URL = '';
+    // Dedicated origin-locked CORS relay (hosted via Cloudflare Tunnel on relay.slkp.info)
+    const DEFAULT_CORS_RELAY_URL = 'https://relay.slkp.info/?url={url}';
 
     let currentStreamTab = 'orthologs';
     let lastFailedRemoteUrl = '';
