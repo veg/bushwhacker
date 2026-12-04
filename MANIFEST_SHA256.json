@@ -1,11 +1,11 @@
 {
   "package": "bushwhacker_science_zenodo_v1.0",
   "total_files": 527,
-  "total_bytes": 92132451,
+  "total_bytes": 92134333,
   "files": {
     ".github/workflows/publish-python.yml": {
-      "bytes": 3219,
-      "sha256": "d98020682b277e5cc154ea9e7255c22df733196ef874d0daa99b1197a5c4c205"
+      "bytes": 4855,
+      "sha256": "073a149e743f2a6acb92f6b605b809c6a0fd2060246281e99d92298acdc42b25"
     },
     ".zenodo.json": {
       "bytes": 2886,
@@ -36,8 +36,8 @@
       "sha256": "2541240f6ae94575d0c5cc5cd3f64c43876145208094f27be595f8737e63d61f"
     },
     "README.md": {
-      "bytes": 18846,
-      "sha256": "bccb111ebcc869e153deb92d2e6390b61970c2550fb909bda05beadbe4449ef6"
+      "bytes": 18969,
+      "sha256": "235ca1b7bfacb62824531a21e32ff5248ed2b7f409916782201131a843ec4941"
     },
     "data/DATA_MANIFEST.json": {
       "bytes": 26471,
@@ -572,8 +572,8 @@
       "sha256": "43778760355db7e61dd38d1f6646e8863b2afffa857fc840ae285307e7263a4e"
     },
     "docs/pkg/README.md": {
-      "bytes": 18846,
-      "sha256": "bccb111ebcc869e153deb92d2e6390b61970c2550fb909bda05beadbe4449ef6"
+      "bytes": 18969,
+      "sha256": "235ca1b7bfacb62824531a21e32ff5248ed2b7f409916782201131a843ec4941"
     },
     "docs/pkg/bushwhacker.d.ts": {
       "bytes": 3933,
