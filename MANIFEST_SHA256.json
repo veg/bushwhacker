@@ -1,11 +1,11 @@
 {
   "package": "bushwhacker_science_zenodo_v1.0",
   "total_files": 527,
-  "total_bytes": 92132928,
+  "total_bytes": 92134333,
   "files": {
     ".github/workflows/publish-python.yml": {
-      "bytes": 3450,
-      "sha256": "f1674dc55a9dc4840109bef16bdf23a41288fbe71fb9e24426105ee2e4834933"
+      "bytes": 4855,
+      "sha256": "073a149e743f2a6acb92f6b605b809c6a0fd2060246281e99d92298acdc42b25"
     },
     ".zenodo.json": {
       "bytes": 2886,
