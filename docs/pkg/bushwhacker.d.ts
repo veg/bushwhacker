@@ -28,6 +28,11 @@ export class WasmBushwhacker {
      * or Discrete/Ordered CSV/TSV matrices.
      */
     infer_fasta(fasta_text: string, coding_aware: boolean, detect_shunts: boolean, min_shunt_sites: number): string;
+    /**
+     * Induce an MDL phylogenetic graph on a SQUINT `.hnex` archive (or any alignment) with
+     * explicit component/scale/region/taxa slicing options.
+     */
+    infer_squint_with_options(input_text: string, data_mode: string, coding_aware: boolean, detect_shunts: boolean, min_shunt_sites: number, no_mult_pen: boolean, empirical_alpha: boolean, starting_newick: string, component_id: number, squint_scale: string, region_spec: string, taxa_csv: string): string;
     constructor();
 }
 
@@ -41,6 +46,7 @@ export interface InitOutput {
     readonly wasmbushwhacker_infer_alignment: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly wasmbushwhacker_infer_alignment_with_options: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly wasmbushwhacker_infer_fasta: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly wasmbushwhacker_infer_squint_with_options: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number) => [number, number, number, number];
     readonly wasmbushwhacker_new: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;

@@ -5422,7 +5422,7 @@ fn build_protein_binary_refinement(
     bin_adj
 }
 
-fn serialize_protein_newick(
+pub(crate) fn serialize_protein_newick(
     adj: &BTreeMap<usize, Vec<usize>>,
     names: &[String],
     branches: &[BranchRecord],
@@ -6225,5 +6225,6 @@ pub fn infer_protein_mdl(
         runtime_sec,
         site_weights: tree_weights,
         terminal_loads,
+        squint_meta: None,
     })
 }

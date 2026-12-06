@@ -187,6 +187,70 @@ export class WasmBushwhacker {
             wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
         }
     }
+    /**
+     * Induce an MDL phylogenetic graph on a SQUINT `.hnex` archive (or any alignment) with
+     * explicit component/scale/region/taxa slicing options.
+     * @param {string} input_text
+     * @param {string} data_mode
+     * @param {boolean} coding_aware
+     * @param {boolean} detect_shunts
+     * @param {number} min_shunt_sites
+     * @param {boolean} no_mult_pen
+     * @param {boolean} empirical_alpha
+     * @param {string} starting_newick
+     * @param {number} component_id
+     * @param {string} squint_scale
+     * @param {string} region_spec
+     * @param {string} taxa_csv
+     * @returns {string}
+     */
+    infer_squint_with_options(input_text, data_mode, coding_aware, detect_shunts, min_shunt_sites, no_mult_pen, empirical_alpha, starting_newick, component_id, squint_scale, region_spec, taxa_csv) {
+        let deferred14_0;
+        let deferred14_1;
+        try {
+            const val7 = +coding_aware;
+            const val8 = +detect_shunts;
+            const val9 = +min_shunt_sites;
+            const val10 = +no_mult_pen;
+            const val11 = +empirical_alpha;
+            const val12 = +component_id;
+            let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5;
+            try {
+                ptr0 = passStringToWasm0(input_text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len0 = WASM_VECTOR_LEN;
+                ptr1 = passStringToWasm0(data_mode, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len1 = WASM_VECTOR_LEN;
+                ptr2 = passStringToWasm0(starting_newick, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len2 = WASM_VECTOR_LEN;
+                ptr3 = passStringToWasm0(squint_scale, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len3 = WASM_VECTOR_LEN;
+                ptr4 = passStringToWasm0(region_spec, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len4 = WASM_VECTOR_LEN;
+                ptr5 = passStringToWasm0(taxa_csv, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len5 = WASM_VECTOR_LEN;
+            } catch (e) {
+                if (ptr5) { wasm.__wbindgen_free(ptr5, len5 * 1, 1); }
+                if (ptr4) { wasm.__wbindgen_free(ptr4, len4 * 1, 1); }
+                if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+                if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+                if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+                throw e;
+            }
+            const ret = wasm.wasmbushwhacker_infer_squint_with_options(this.__wbg_ptr, ptr0, len0, ptr1, len1, val7, val8, val9, val10, val11, ptr2, len2, val12, ptr3, len3, ptr4, len4, ptr5, len5);
+            var ptr13 = ret[0];
+            var len13 = ret[1];
+            if (ret[3]) {
+                ptr13 = 0; len13 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred14_0 = ptr13;
+            deferred14_1 = len13;
+            return getStringFromWasm0(ptr13, len13);
+        } finally {
+            wasm.__wbindgen_free(deferred14_0, deferred14_1, 1);
+        }
+    }
     constructor() {
         const ret = wasm.wasmbushwhacker_new();
         this.__wbg_ptr = ret;

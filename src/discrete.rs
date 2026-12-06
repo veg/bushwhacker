@@ -5379,6 +5379,7 @@ pub fn infer_discrete_mdl(
         runtime_sec,
         site_weights: subst.dist_weights,
         terminal_loads,
+        squint_meta: None,
     })
 }
 

@@ -8,6 +8,10 @@ use bushwhacker::discrete::{
     encode_discrete_sequences, infer_discrete_mdl, parse_discrete_file, parse_discrete_str,
     DiscreteMode,
 };
+use bushwhacker::squint::{
+    infer_squint_archive, is_hnex_str, is_sqlite_bytes, read_hdb_file, read_hnex_str,
+    SquintComponentRun, SquintFilterOptions, SquintScaleMode,
+};
 use bushwhacker::{
     compress_alignment_to_bwz, configure_thread_pool, decompress_alignment_from_bwz,
     detect_sequence_alphabet_kind, discrete_matrix_to_symbol_seqs,
@@ -20,11 +24,12 @@ fn print_usage(prog: &str) {
          (Bipartition Unification, Shunt Hunting, & Weighted Hub Aggregation via\n\
           Combinadic Kolmogorov Entropy Reduction)\n\n\
          Usage:\n  \
-           {prog} <input.fasta|phylip|nexus|csv|tsv|bwz> [options]\n\n\
+           {prog} <input.fasta|phylip|nexus|hnex|hdb|csv|tsv|bwz> [options]\n\n\
          Supported Input Formats (auto-detected):\n  \
            - FASTA   (.fa, .fasta, .fna)\n  \
            - PHYLIP  (.phy, .phylip; strict 10-char or relaxed, sequential or interleaved)\n  \
            - NEXUS   (.nex, .nexus, .nxs; DATA or CHARACTERS blocks, sequential or interleaved)\n  \
+           - SQUINT  (.hnex Hierarchical NEXUS everywhere; .hdb SQLite archive with --features sqlite)\n  \
            - CSV/TSV (.csv, .tsv; K-state discrete or ordered copy-number / genotype matrices)\n  \
            - BWZ     (.bwz; Bushwhacker lossless phylogenetic archive for --decompress)\n\n\
          Options:\n  \
@@ -46,6 +51,10 @@ fn print_usage(prog: &str) {
            --min-shunt-sites <N>        Minimum parallel mutations to evaluate a shunt (default: 2)\n  \
            --no-mult-pen                Ablation: omit Rissanen branch multiplicity penalty\n  \
            --empirical-alpha            Ablation: estimate Gamma(alpha, alpha) rate shape from Fitch steps\n  \
+           --component <ID>             SQUINT: run specific homology component ID (default: all)\n  \
+           --squint-scale <SCALE>       SQUINT: 'all' (GlobalFine + CladeLocalFine) or 'global-core'\n  \
+           --region <SPEC>              SQUINT: slice columns (START-END, SEQ:START-END, nt:SEQ:START-END)\n  \
+           --taxa <T1,T2,...>           SQUINT: restrict component sequences to comma-separated taxa\n  \
            -T, --threads <N>            Worker threads for parallel MDL induction (default: all cores)\n  \
            -h, --help                   Print this help message\n  \
            -V, --version                Print version information\n\n\
@@ -197,6 +206,7 @@ fn serialize_json(
     alphabet_label: &str,
     k_states: usize,
     feature_names: &[String],
+    multi_components: Option<&[SquintComponentRun]>,
 ) -> String {
     let one_to_one_sites = alphabet_label != "nucleotide";
     let feature_names_json = if feature_names.is_empty() {
@@ -313,8 +323,36 @@ fn serialize_json(
         })
         .collect();
 
+    let mut extra_tail = String::new();
+    if let Some(ref sm) = res.squint_meta {
+        if let Ok(sm_json) = serde_json::to_string_pretty(sm) {
+            let indented = sm_json.replace('\n', "\n  ");
+            extra_tail.push_str(&format!(",\n  \"squint_meta\": {indented}"));
+        }
+    }
+    if let Some(comp_runs) = multi_components {
+        if comp_runs.len() > 1 {
+            let comp_items: Vec<String> = comp_runs
+                .iter()
+                .map(|cr| {
+                    let inner = serialize_json(
+                        &cr.result,
+                        fasta_path,
+                        cr.alphabet_mode,
+                        cr.k_states,
+                        &[],
+                        None,
+                    );
+                    let trimmed = inner.trim().replace('\n', "\n    ");
+                    format!("    {trimmed}")
+                })
+                .collect();
+            extra_tail.push_str(&format!(",\n  \"components\": [\n{}\n  ]", comp_items.join(",\n")));
+        }
+    }
+
     format!(
-        "{{\n  \"tool\": \"BUSHWHACKER\",\n  \"version\": {},\n  \"input\": {},\n  \"alphabet\": {},\n  \"alphabet_mode\": {},\n  \"k_states\": {},\n  \"feature_names\": {},\n  \"n_taxa\": {},\n  \"seq_len\": {},\n  \"raw_Description_Length_nats\": {:.2},\n  \"star_tree_MDL_nats\": {:.2},\n  \"tree_MDL_nats\": {:.2},\n  \"network_MDL_nats\": {:.2},\n  \"compression_ratio_vs_star\": {:.4},\n  \"resolved_internal_splits\": {},\n  \"max_binary_splits\": {},\n  \"polytomy_nodes\": {},\n  \"certified_shunts\": {},\n  \"runtime_sec\": {:.4},\n  \"newick\": {},\n  \"binary_newick\": {},\n  \"internal_branches\": [\n{}\n  ],\n  \"shunts\": [\n{}\n  ]\n}}\n",
+        "{{\n  \"tool\": \"BUSHWHACKER\",\n  \"version\": {},\n  \"input\": {},\n  \"alphabet\": {},\n  \"alphabet_mode\": {},\n  \"k_states\": {},\n  \"feature_names\": {},\n  \"n_taxa\": {},\n  \"seq_len\": {},\n  \"raw_Description_Length_nats\": {:.2},\n  \"star_tree_MDL_nats\": {:.2},\n  \"tree_MDL_nats\": {:.2},\n  \"network_MDL_nats\": {:.2},\n  \"compression_ratio_vs_star\": {:.4},\n  \"resolved_internal_splits\": {},\n  \"max_binary_splits\": {},\n  \"polytomy_nodes\": {},\n  \"certified_shunts\": {},\n  \"runtime_sec\": {:.4},\n  \"newick\": {},\n  \"binary_newick\": {},\n  \"internal_branches\": [\n{}\n  ],\n  \"shunts\": [\n{}\n  ]{}\n}}\n",
         json_escape(env!("CARGO_PKG_VERSION")),
         json_escape(fasta_path),
         json_escape(alphabet_label),
@@ -336,7 +374,8 @@ fn serialize_json(
         json_escape(&res.newick),
         json_escape(&res.binary_newick),
         internal_branches.join(",\n"),
-        shunt_entries.join(",\n")
+        shunt_entries.join(",\n"),
+        extra_tail
     )
 }
 
@@ -369,6 +408,7 @@ fn main() {
     let mut no_mult_pen = false;
     let mut empirical_alpha = false;
     let mut num_threads: Option<usize> = None;
+    let mut squint_filters = SquintFilterOptions::default();
 
     let mut i = 1;
     while i < args.len() {
@@ -459,6 +499,55 @@ fn main() {
             "--empirical-alpha" => {
                 empirical_alpha = true;
             }
+            "--component" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Error: missing argument for --component");
+                    process::exit(1);
+                }
+                let cid: usize = args[i].parse().unwrap_or_else(|_| {
+                    eprintln!("Error: invalid non-negative integer for --component: {}", args[i]);
+                    process::exit(1);
+                });
+                squint_filters.component = Some(cid);
+            }
+            "--squint-scale" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Error: missing argument for --squint-scale");
+                    process::exit(1);
+                }
+                let sc = SquintScaleMode::from_cli(&args[i]).unwrap_or_else(|e| {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                });
+                squint_filters.scale = Some(sc);
+            }
+            "--region" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Error: missing argument for --region");
+                    process::exit(1);
+                }
+                squint_filters.region = Some(args[i].clone());
+            }
+            "--taxa" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Error: missing argument for --taxa");
+                    process::exit(1);
+                }
+                let tvec: Vec<String> = args[i]
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if tvec.is_empty() {
+                    eprintln!("Error: --taxa list cannot be empty");
+                    process::exit(1);
+                }
+                squint_filters.taxa = Some(tvec);
+            }
             "--min-shunt-sites" => {
                 i += 1;
                 if i >= args.len() {
@@ -526,6 +615,10 @@ fn main() {
             ("--min-shunt-sites", min_shunt_sites_set),
             ("--no-mult-pen", no_mult_pen),
             ("--empirical-alpha", empirical_alpha),
+            ("--component", squint_filters.component.is_some()),
+            ("--squint-scale", squint_filters.scale.is_some()),
+            ("--region", squint_filters.region.is_some()),
+            ("--taxa", squint_filters.taxa.is_some()),
             ("-T/--threads", num_threads.is_some()),
         ];
         if let Some((flag, _)) = conflicts.iter().find(|(_, set)| *set) {
@@ -607,8 +700,22 @@ fn main() {
     });
     let starting_newick: Option<(&str, bool)> = starting_tree.as_deref().map(|s| (s, false));
 
+    let has_squint_flag = squint_filters.component.is_some()
+        || squint_filters.scale.is_some()
+        || squint_filters.region.is_some()
+        || squint_filters.taxa.is_some();
+
+    let mut squint_multi_runs: Option<Vec<SquintComponentRun>> = None;
+
     let (names, seqs_opt, alphabet_label, k_states, feature_names, res) =
         if let Some(d_mode) = discrete_mode {
+            if has_squint_flag {
+                eprintln!(
+                    "Error: SQUINT slicing flags (--component/--squint-scale/--region/--taxa) \
+                     apply only to SQUINT .hnex/.hdb inputs, not discrete matrices."
+                );
+                process::exit(1);
+            }
             let cm = parse_discrete_file(Path::new(&fasta)).unwrap_or_else(|e| {
                 eprintln!("Error reading discrete character matrix '{fasta}': {e}");
                 process::exit(1);
@@ -624,9 +731,6 @@ fn main() {
                 eprintln!("Error running discrete BUSHWHACKER on '{fasta}': {e}");
                 process::exit(1);
             });
-            // Archive the canonical symbol rendering of the matrix (same
-            // representation the WASM compressor stores) so --compress works
-            // on character-matrix input too.
             let sym_seqs = discrete_matrix_to_symbol_seqs(&cm);
             (
                 cm.names,
@@ -637,67 +741,109 @@ fn main() {
                 r,
             )
         } else {
-            // Mirror the WASM `auto` dispatch in `infer_any_alignment_json`: CSV/TSV
-            // character matrices and 0/1 or 0..K-1 alignment-format inputs route to
-            // the discrete engine; protein and nucleotide stay on the primary engine.
-            let input_text = fs::read_to_string(&fasta).unwrap_or_else(|e| {
-                if fasta.ends_with(".bwz") {
-                    eprintln!(
-                        "Error reading alignment '{fasta}': {e}\n\
-                         Hint: a .bwz archive is restored with -d/--decompress <out.fa>."
-                    );
-                } else {
-                    eprintln!("Error reading alignment '{fasta}': {e}");
-                }
+            // Read raw bytes first so binary `.hdb` SQLite3 and `.bwz` archives are detected
+            // cleanly before UTF-8 conversion.
+            let raw_bytes = fs::read(&fasta).unwrap_or_else(|e| {
+                eprintln!("Error reading input '{fasta}': {e}");
                 process::exit(1);
             });
-            if input_text.starts_with("BWZ1") {
+            if raw_bytes.starts_with(b"BWZ1") {
                 eprintln!(
                     "Error: '{fasta}' is a .bwz archive; restore it with -d/--decompress <out.fa>."
                 );
                 process::exit(1);
             }
-            if looks_like_csv_or_tsv_matrix(&input_text) {
-                reject_discrete_ignored_flags(
-                    force_protein,
-                    translate_coding,
-                    no_coding,
-                    no_mult_pen,
-                    empirical_alpha,
-                );
-                let cm = parse_discrete_str(&input_text).unwrap_or_else(|e| {
-                    eprintln!("Error reading discrete character matrix '{fasta}': {e}");
+
+            let is_hdb = is_sqlite_bytes(&raw_bytes)
+                || Path::new(&fasta)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case("hdb"))
+                    .unwrap_or(false);
+
+            let maybe_squint_arch = if is_hdb {
+                Some(read_hdb_file(Path::new(&fasta)).unwrap_or_else(|e| {
+                    eprintln!("Error reading SQUINT .hdb '{fasta}': {e}");
+                    process::exit(1);
+                }))
+            } else if let Ok(txt) = std::str::from_utf8(&raw_bytes) {
+                if is_hnex_str(txt) {
+                    Some(read_hnex_str(txt).unwrap_or_else(|e| {
+                        eprintln!("Error reading SQUINT .hnex '{fasta}': {e}");
+                        process::exit(1);
+                    }))
+                } else {
+                    None
+                }
+            } else {
+                eprintln!("Error reading alignment '{fasta}': input is not valid UTF-8 text or SQUINT .hdb");
+                process::exit(1);
+            };
+
+            if let Some(arch) = maybe_squint_arch {
+                let d_mode_str = if translate_coding {
+                    "translate"
+                } else if force_protein {
+                    "protein"
+                } else {
+                    "auto"
+                };
+                let sq_inf = infer_squint_archive(
+                    &arch,
+                    &engine,
+                    d_mode_str,
+                    starting_tree.as_deref(),
+                    &squint_filters,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("Error running BUSHWHACKER on SQUINT archive '{fasta}': {e}");
                     process::exit(1);
                 });
-                let (d_mode, lbl) = if cm.k_states <= 2 {
-                    (DiscreteMode::Unordered, "binary")
+
+                if out_compress.is_some() && sq_inf.runs.len() > 1 {
+                    eprintln!(
+                        "Error: '{fasta}' contains {} separate homology components; pass --component <ID> to compress a single component into .bwz.",
+                        sq_inf.runs.len()
+                    );
+                    process::exit(1);
+                }
+
+                let primary_idx = if squint_filters.component.is_some() {
+                    0
                 } else {
-                    (DiscreteMode::Ordered, "ordered")
+                    sq_inf
+                        .runs
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, r)| (r.result.n_taxa, r.result.n_sites))
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(0)
                 };
-                engine.discrete_mode = Some(d_mode);
-                let r = infer_discrete_mdl(&engine, &cm, d_mode, starting_newick)
-                    .unwrap_or_else(|e| {
-                        eprintln!("Error running discrete BUSHWHACKER on '{fasta}': {e}");
-                        process::exit(1);
-                    });
-                let sym_seqs = discrete_matrix_to_symbol_seqs(&cm);
+                let primary = sq_inf.runs[primary_idx].clone();
+                if sq_inf.runs.len() > 1 {
+                    squint_multi_runs = Some(sq_inf.runs);
+                }
                 (
-                    cm.names,
-                    Some(sym_seqs),
-                    lbl,
-                    cm.k_states,
-                    cm.feature_names,
-                    r,
+                    primary.names,
+                    Some(primary.materialized_seqs),
+                    primary.alphabet_mode,
+                    primary.k_states,
+                    Vec::new(),
+                    primary.result,
                 )
             } else {
-                let (nms, sqs) = parse_alignment_str(&input_text).unwrap_or_else(|e| {
+                if has_squint_flag {
+                    eprintln!(
+                        "Error: SQUINT slicing flags (--component/--squint-scale/--region/--taxa) \
+                         require a SQUINT .hnex or .hdb input archive."
+                    );
+                    process::exit(1);
+                }
+                let input_text = String::from_utf8(raw_bytes).unwrap_or_else(|e| {
                     eprintln!("Error reading alignment '{fasta}': {e}");
                     process::exit(1);
                 });
-                let alphabet_kind = detect_sequence_alphabet_kind(&sqs);
-                let is_prot =
-                    force_protein || translate_coding || alphabet_kind == "protein";
-                if !is_prot && matches!(alphabet_kind, "binary" | "ordered") {
+                if looks_like_csv_or_tsv_matrix(&input_text) {
                     reject_discrete_ignored_flags(
                         force_protein,
                         translate_coding,
@@ -705,14 +851,14 @@ fn main() {
                         no_mult_pen,
                         empirical_alpha,
                     );
-                    let cm = encode_discrete_sequences(&nms, &sqs).unwrap_or_else(|e| {
-                        eprintln!("Error encoding discrete characters in '{fasta}': {e}");
+                    let cm = parse_discrete_str(&input_text).unwrap_or_else(|e| {
+                        eprintln!("Error reading discrete character matrix '{fasta}': {e}");
                         process::exit(1);
                     });
-                    let d_mode = if alphabet_kind == "ordered" {
-                        DiscreteMode::Ordered
+                    let (d_mode, lbl) = if cm.k_states <= 2 {
+                        (DiscreteMode::Unordered, "binary")
                     } else {
-                        DiscreteMode::Unordered
+                        (DiscreteMode::Ordered, "ordered")
                     };
                     engine.discrete_mode = Some(d_mode);
                     let r = infer_discrete_mdl(&engine, &cm, d_mode, starting_newick)
@@ -720,110 +866,220 @@ fn main() {
                             eprintln!("Error running discrete BUSHWHACKER on '{fasta}': {e}");
                             process::exit(1);
                         });
-                    // The raw symbol strings are archived verbatim so the .bwz
-                    // payload round-trips the original input, not a re-encode.
+                    let sym_seqs = discrete_matrix_to_symbol_seqs(&cm);
                     (
                         cm.names,
-                        Some(sqs),
-                        alphabet_kind,
+                        Some(sym_seqs),
+                        lbl,
                         cm.k_states,
                         cm.feature_names,
                         r,
                     )
                 } else {
-                    let r = if let Some((in_nwk, unrooted)) = starting_newick {
-                        engine
-                            .infer_with_starting_newick(&nms, &sqs, in_nwk, unrooted)
+                    let (nms, sqs) = parse_alignment_str(&input_text).unwrap_or_else(|e| {
+                        eprintln!("Error reading alignment '{fasta}': {e}");
+                        process::exit(1);
+                    });
+                    let alphabet_kind = detect_sequence_alphabet_kind(&sqs);
+                    let is_prot =
+                        force_protein || translate_coding || alphabet_kind == "protein";
+                    if !is_prot && matches!(alphabet_kind, "binary" | "ordered") {
+                        reject_discrete_ignored_flags(
+                            force_protein,
+                            translate_coding,
+                            no_coding,
+                            no_mult_pen,
+                            empirical_alpha,
+                        );
+                        let cm = encode_discrete_sequences(&nms, &sqs).unwrap_or_else(|e| {
+                            eprintln!("Error encoding discrete characters in '{fasta}': {e}");
+                            process::exit(1);
+                        });
+                        let d_mode = if alphabet_kind == "ordered" {
+                            DiscreteMode::Ordered
+                        } else {
+                            DiscreteMode::Unordered
+                        };
+                        engine.discrete_mode = Some(d_mode);
+                        let r = infer_discrete_mdl(&engine, &cm, d_mode, starting_newick)
                             .unwrap_or_else(|e| {
-                                eprintln!(
-                                    "Error contracting tree '{}' on '{fasta}': {e}",
-                                    contract_tree.as_deref().unwrap_or_default()
-                                );
+                                eprintln!("Error running discrete BUSHWHACKER on '{fasta}': {e}");
+                                process::exit(1);
+                            });
+                        (
+                            cm.names,
+                            Some(sqs),
+                            alphabet_kind,
+                            cm.k_states,
+                            cm.feature_names,
+                            r,
+                        )
+                    } else {
+                        let r = if let Some((in_nwk, unrooted)) = starting_newick {
+                            engine
+                                .infer_with_starting_newick(&nms, &sqs, in_nwk, unrooted)
+                                .unwrap_or_else(|e| {
+                                    eprintln!(
+                                        "Error contracting tree '{}' on '{fasta}': {e}",
+                                        contract_tree.as_deref().unwrap_or_default()
+                                    );
+                                    process::exit(1);
+                                })
+                        } else {
+                            engine.infer(&nms, &sqs).unwrap_or_else(|e| {
+                                eprintln!("Error running BUSHWHACKER on '{fasta}': {e}");
                                 process::exit(1);
                             })
-                    } else {
-                        engine.infer(&nms, &sqs).unwrap_or_else(|e| {
-                            eprintln!("Error running BUSHWHACKER on '{fasta}': {e}");
-                            process::exit(1);
-                        })
-                    };
-                    // Report "translate" so the JSON `alphabet_mode` matches the
-                    // WASM vocabulary for the same operation.
-                    let label = if translate_coding {
-                        "translate"
-                    } else if is_prot {
-                        "protein"
-                    } else {
-                        "nucleotide"
-                    };
-                    let k = if is_prot { 20 } else { 4 };
-                    (nms, Some(sqs), label, k, Vec::new(), r)
+                        };
+                        let label = if translate_coding {
+                            "translate"
+                        } else if is_prot {
+                            "protein"
+                        } else {
+                            "nucleotide"
+                        };
+                        let k = if is_prot { 20 } else { 4 };
+                        (nms, Some(sqs), label, k, Vec::new(), r)
+                    }
                 }
             }
         };
-    let one_to_one_sites = alphabet_label != "nucleotide";
-
-    println!("{}", "=".repeat(78));
-    println!(
-        "BUSHWHACKER Summary: {}  (N={} taxa, L={} sites)",
-        fasta, res.n_taxa, res.n_sites
-    );
-    println!("{}", "-".repeat(78));
-    println!("  Raw Uncompressed DL   : {:12.1} nats", res.raw_uncompressed_nats);
-    println!("  Star Tree MDL (Null)  : {:12.1} nats", res.star_tree_nats);
-    println!(
-        "  Induced Tree MDL      : {:12.1} nats  ({:.2}% of Star)",
-        res.backbone_tree_nats,
-        100.0 * res.backbone_tree_nats / res.star_tree_nats.max(1e-9)
-    );
-    println!(
-        "  Induced Network MDL   : {:12.1} nats  ({:.2}% of Star)",
-        res.full_graph_nats,
-        100.0 * res.full_graph_nats / res.star_tree_nats.max(1e-9)
-    );
-    println!(
-        "  Resolved Splits       : {:4} / {:4} binary splits ({} polytomy hubs)",
-        res.n_internal_branches, res.max_binary_internal_branches, res.polytomy_nodes
-    );
-    println!("  Certified Shunts      : {:4}", res.shunts.len());
-    for (idx, s) in res.shunts.iter().enumerate() {
-        let codons: Vec<usize> = s
-            .sites
-            .iter()
-            .map(|&x| if one_to_one_sites { x + 1 } else { x / 3 + 1 })
-            .collect();
+    let print_single_summary = |r: &BushwhackerResult, lbl: &str, hdr_suffix: &str| {
+        let one_to_one = lbl != "nucleotide";
+        println!("{}", "=".repeat(78));
         println!(
-            "    [{}] {}  {} <-> {}  (+{:.2} nats, P={:.1}%, m={} sites, {}={:?})",
-            idx + 1,
-            s.mode,
-            s.label_u,
-            s.label_v,
-            s.net_mdl_gain_nats,
-            100.0 * s.posterior_prob,
-            s.shared_mutations,
-            match alphabet_label {
-                "protein" | "translate" => "residues",
-                "nucleotide" => "codons",
-                _ => "features_1based",
-            },
-            codons
+            "BUSHWHACKER Summary: {}{}  (N={} taxa, L={} sites)",
+            fasta, hdr_suffix, r.n_taxa, r.n_sites
         );
+        println!("{}", "-".repeat(78));
+        if let Some(ref sm) = r.squint_meta {
+            let refined_splits: usize = sm
+                .clade_refinements
+                .iter()
+                .map(|c| c.resolved_splits_added)
+                .sum();
+            let incomp_blocks = sm
+                .clade_refinements
+                .iter()
+                .filter(|c| c.status == "incompatible_with_backbone")
+                .count();
+            println!(
+                "  SQUINT Homology       : comp {}/{} (mode={}, scale={}, Global={}, CladeLocal={}, Private={})",
+                sm.comp_id,
+                sm.total_components,
+                sm.squint_mode,
+                sm.scale_policy,
+                sm.n_global_cols,
+                sm.n_clade_local_cols,
+                sm.n_lineage_private_cols
+            );
+            if refined_splits > 0 || incomp_blocks > 0 {
+                println!(
+                    "  Clade-Local Refinement: +{} crown splits ({} guide-incompatible blocks rejected)",
+                    refined_splits, incomp_blocks
+                );
+            }
+            if !sm.polytomy_diagnostics.is_empty() {
+                let n_sat = sm
+                    .polytomy_diagnostics
+                    .iter()
+                    .filter(|d| d.classification == "horizon_saturated")
+                    .count();
+                let n_starved = sm.polytomy_diagnostics.len() - n_sat;
+                println!(
+                    "  Polytomy Diagnostics  : {} data-starved, {} horizon-saturated ({} bubbles)",
+                    n_starved, n_sat, sm.horizon_bubbles_total
+                );
+            }
+        }
+        println!("  Raw Uncompressed DL   : {:12.1} nats", r.raw_uncompressed_nats);
+        println!("  Star Tree MDL (Null)  : {:12.1} nats", r.star_tree_nats);
+        println!(
+            "  Induced Tree MDL      : {:12.1} nats  ({:.2}% of Star)",
+            r.backbone_tree_nats,
+            100.0 * r.backbone_tree_nats / r.star_tree_nats.max(1e-9)
+        );
+        println!(
+            "  Induced Network MDL   : {:12.1} nats  ({:.2}% of Star)",
+            r.full_graph_nats,
+            100.0 * r.full_graph_nats / r.star_tree_nats.max(1e-9)
+        );
+        println!(
+            "  Resolved Splits       : {:4} / {:4} binary splits ({} polytomy hubs)",
+            r.n_internal_branches, r.max_binary_internal_branches, r.polytomy_nodes
+        );
+        println!("  Certified Shunts      : {:4}", r.shunts.len());
+        for (idx, s) in r.shunts.iter().enumerate() {
+            let codons: Vec<usize> = s
+                .sites
+                .iter()
+                .map(|&x| if one_to_one { x + 1 } else { x / 3 + 1 })
+                .collect();
+            println!(
+                "    [{}] {}  {} <-> {}  (+{:.2} nats, P={:.1}%, m={} sites, {}={:?})",
+                idx + 1,
+                s.mode,
+                s.label_u,
+                s.label_v,
+                s.net_mdl_gain_nats,
+                100.0 * s.posterior_prob,
+                s.shared_mutations,
+                match lbl {
+                    "protein" | "translate" => "residues",
+                    "nucleotide" => "codons",
+                    _ => "features_1based",
+                },
+                codons
+            );
+        }
+        println!("  Runtime               : {:.4} s", r.runtime_sec);
+        println!("{}", "=".repeat(78));
+    };
+
+    if let Some(ref mruns) = squint_multi_runs {
+        for cr in mruns {
+            print_single_summary(
+                &cr.result,
+                cr.alphabet_mode,
+                &format!(" [component {}]", cr.comp_id),
+            );
+        }
+    } else {
+        print_single_summary(&res, alphabet_label, "");
     }
-    println!("  Runtime               : {:.4} s", res.runtime_sec);
-    println!("{}", "=".repeat(78));
+
+    let formatted_newick_out = if let Some(ref mruns) = squint_multi_runs {
+        mruns
+            .iter()
+            .map(|cr| format!("# Component {} (N={})\n{}", cr.comp_id, cr.result.n_taxa, cr.result.newick))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        res.newick.clone()
+    };
+
+    let formatted_binary_out = if let Some(ref mruns) = squint_multi_runs {
+        mruns
+            .iter()
+            .map(|cr| format!("# Component {} (N={})\n{}", cr.comp_id, cr.result.n_taxa, cr.result.binary_newick))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        res.binary_newick.clone()
+    };
 
     if let Some(nwk_path) = out_newick {
-        fs::write(&nwk_path, format!("{}\n", res.newick)).unwrap_or_else(|e| {
+        fs::write(&nwk_path, format!("{formatted_newick_out}\n")).unwrap_or_else(|e| {
             eprintln!("Error writing Newick to '{nwk_path}': {e}");
             process::exit(1);
         });
         println!("Wrote Newick tree to: {nwk_path}");
     } else if out_compress.is_none() {
-        println!("\nNewick Tree:\n{}", res.newick);
+        println!("\nNewick Tree:\n{formatted_newick_out}");
     }
 
     if let Some(bin_path) = out_binary {
-        fs::write(&bin_path, format!("{}\n", res.binary_newick)).unwrap_or_else(|e| {
+        fs::write(&bin_path, format!("{formatted_binary_out}\n")).unwrap_or_else(|e| {
             eprintln!("Error writing binary Newick to '{bin_path}': {e}");
             process::exit(1);
         });
@@ -831,7 +1087,14 @@ fn main() {
     }
 
     if let Some(json_path) = out_json {
-        let json_str = serialize_json(&res, &fasta, alphabet_label, k_states, &feature_names);
+        let json_str = serialize_json(
+            &res,
+            &fasta,
+            alphabet_label,
+            k_states,
+            &feature_names,
+            squint_multi_runs.as_deref(),
+        );
         fs::write(&json_path, json_str).unwrap_or_else(|e| {
             eprintln!("Error writing JSON to '{json_path}': {e}");
             process::exit(1);

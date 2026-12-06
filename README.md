@@ -70,12 +70,13 @@ cargo build --release
 ### Usage
 
 ```text
-./target/release/bushwhacker <input.fasta|faa|phy|nex|csv|tsv> [options]
+./target/release/bushwhacker <input.fasta|faa|phy|nex|hnex|hdb|csv|tsv> [options]
 
 Supported Input Formats & Alphabets (auto-detected):
   - FASTA / FAA (.fa, .fasta, .fna, .faa; DNA, RNA, 20-state Protein, or 0/1/0-9 discrete states)
   - PHYLIP      (.phy, .phylip; strict 10-char or relaxed, sequential or interleaved)
   - NEXUS       (.nex, .nexus, .nxs; DATA or CHARACTERS blocks, sequential or interleaved)
+  - SQUINT      (.hnex Hierarchical NEXUS everywhere including WASM; .hdb SQLite3 with --features sqlite)
   - CSV / TSV   (.csv, .tsv; binary 0/1 somatic mutations, unordered K-state traits, ordered copy numbers)
 
 Options:
@@ -97,6 +98,10 @@ Options:
   --min-shunt-sites <N>        Minimum parallel mutations to evaluate a shunt (default: 2)
   --no-mult-pen                Ablation: omit Rissanen branch multiplicity penalty
   --empirical-alpha            Ablation: estimate Gamma(alpha, alpha) rate shape from Fitch steps
+  --component <ID>             SQUINT: run specific homology component ID (default: all)
+  --squint-scale <SCALE>       SQUINT: 'all' (GlobalFine + CladeLocalFine) or 'global-core'
+  --region <SPEC>              SQUINT: slice columns (START-END, SEQ:START-END, nt:SEQ:START-END)
+  --taxa <T1,T2,...>           SQUINT: restrict component sequences to comma-separated taxa
   -T, --threads <N>            Worker threads for parallel MDL induction (default: all cores)
   -h, --help                   Print help message
   -V, --version                Print version information

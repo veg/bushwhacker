@@ -20,6 +20,7 @@ use wasm_bindgen::prelude::*;
 pub mod discrete;
 pub mod nt_gtr;
 pub mod protein;
+pub mod squint;
 
 /// Configure the global Rayon worker thread pool on native targets (`-T` / `--threads`).
 pub fn configure_thread_pool(num_threads: usize) {
@@ -313,6 +314,8 @@ pub struct BushwhackerResult {
     pub runtime_sec: f64,
     pub site_weights: Vec<f64>,
     pub terminal_loads: Vec<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub squint_meta: Option<squint::SquintResultMeta>,
 }
 
 // ---------------------------------------------------------------------------
@@ -406,9 +409,13 @@ pub const IS_PURINE: [u8; 4] = [1, 0, 1, 0];
 /// Translate a 6-bit encoded codon `(b0 << 4) | (b1 << 2) | b2` (where A=0, C=1, G=2, T=3)
 /// into its single-letter amino acid (or b'*' for stop).
 #[inline]
-pub fn translate_codon_idx(idx: u8) -> u8 {
+pub fn translate_codon_idx_code(idx: u8, mito_tga_trp: bool) -> u8 {
     // 64 codons in order AAA(0), AAC(1), AAG(2), AAT(3), ACA(4), ...
+    // Index 56 = (3 << 4) | (2 << 2) | 0 = TGA ('*' in universal, 'W' in vertebrate/yeast/mold mito).
     const TABLE: &[u8; 64] = b"KNKNTTTTRSRSIIMIQHQHPPPPRRRRLLLLEDEDAAAAGGGGVVVV*Y*YSSSS*CWCLFLF";
+    if idx == 56 && mito_tga_trp {
+        return b'W';
+    }
     if (idx as usize) < 64 {
         TABLE[idx as usize]
     } else {
@@ -417,12 +424,22 @@ pub fn translate_codon_idx(idx: u8) -> u8 {
 }
 
 #[inline]
-pub fn translate_bases(b0: i8, b1: i8, b2: i8) -> u8 {
+pub fn translate_codon_idx(idx: u8) -> u8 {
+    translate_codon_idx_code(idx, false)
+}
+
+#[inline]
+pub fn translate_bases_code(b0: i8, b1: i8, b2: i8, mito_tga_trp: bool) -> u8 {
     if b0 < 0 || b1 < 0 || b2 < 0 {
         return b'X';
     }
     let idx = ((b0 as u8) << 4) | ((b1 as u8) << 2) | (b2 as u8);
-    translate_codon_idx(idx)
+    translate_codon_idx_code(idx, mito_tga_trp)
+}
+
+#[inline]
+pub fn translate_bases(b0: i8, b1: i8, b2: i8) -> u8 {
+    translate_bases_code(b0, b1, b2, false)
 }
 
 #[inline]
@@ -1048,6 +1065,15 @@ pub fn detect_coding_frame_and_weights(
     n: usize,
     l: usize,
 ) -> (Vec<f64>, Vec<f64>, bool) {
+    detect_coding_frame_and_weights_code(mat, n, l, false)
+}
+
+pub fn detect_coding_frame_and_weights_code(
+    mat: &[i8],
+    n: usize,
+    l: usize,
+    mito_tga_trp: bool,
+) -> (Vec<f64>, Vec<f64>, bool) {
     let mut dist_weights = vec![1.0_f64; l];
     let mut tree_weights = vec![1.0_f64; l];
     let mut is_coding = false;
@@ -1065,7 +1091,7 @@ pub fn detect_coding_frame_and_weights(
                 let b2 = row[3 * c + 2];
                 if b0 >= 0 && b1 >= 0 && b2 >= 0 {
                     valid_codons += 1;
-                    if translate_bases(b0, b1, b2) == b'*' {
+                    if translate_bases_code(b0, b1, b2, mito_tga_trp) == b'*' {
                         stop_count += 1;
                     }
                 }
@@ -1087,7 +1113,7 @@ pub fn detect_coding_frame_and_weights(
                     if b0 >= 0 && b1 >= 0 && b2 >= 0 {
                         let idx = ((b0 as u8) << 4) | ((b1 as u8) << 2) | (b2 as u8);
                         cod_mask |= 1_u64 << idx;
-                        let aa = translate_codon_idx(idx);
+                        let aa = translate_codon_idx_code(idx, mito_tga_trp);
                         let aa_bit = if aa == b'*' {
                             26
                         } else {
@@ -1144,6 +1170,7 @@ pub struct BushwhackerEngine {
     pub discrete_mode: Option<discrete::DiscreteMode>,
     pub no_mult_pen: bool,
     pub empirical_alpha: bool,
+    pub mito_tga_trp: bool,
 }
 
 impl Default for BushwhackerEngine {
@@ -1157,6 +1184,7 @@ impl Default for BushwhackerEngine {
             discrete_mode: None,
             no_mult_pen: false,
             empirical_alpha: false,
+            mito_tga_trp: false,
         }
     }
 }
@@ -1191,6 +1219,7 @@ impl BushwhackerEngine {
             discrete_mode: None,
             no_mult_pen: false,
             empirical_alpha: false,
+            mito_tga_trp: false,
         }
     }
 
@@ -1228,7 +1257,7 @@ impl BushwhackerEngine {
 
         let (ti_cost, tv_cost) = self.estimate_subst_surprise(&mat, n, l);
         let (_, _, is_coding) = if self.coding_aware {
-            detect_coding_frame_and_weights(&mat, n, l)
+            detect_coding_frame_and_weights_code(&mat, n, l, self.mito_tga_trp)
         } else {
             (vec![1.0; l], vec![1.0; l], false)
         };
@@ -1417,6 +1446,7 @@ impl BushwhackerEngine {
             runtime_sec,
             site_weights: tree_weights,
             terminal_loads,
+            squint_meta: None,
         })
     }
 
@@ -6764,7 +6794,7 @@ impl BushwhackerEngine {
                     let b1 = row[c_start + 1];
                     let b2 = row[c_start + 2];
                     if (0..=3).contains(&b0) && (0..=3).contains(&b1) && (0..=3).contains(&b2) {
-                        let aa = translate_bases(b0, b1, b2);
+                        let aa = translate_bases_code(b0, b1, b2, self.mito_tga_trp);
                         if aa != b'*' && aa != b'X' {
                             seen_aas.insert(aa);
                             if seen_aas.len() >= 2 {
@@ -6899,15 +6929,17 @@ impl BushwhackerEngine {
                             {
                                 let c_start = 3 * (s_int / 3);
                                 if c_start + 2 < l {
-                                    let aa_u = translate_bases(
+                                    let aa_u = translate_bases_code(
                                         st_u_arr[c_start],
                                         st_u_arr[c_start + 1],
                                         st_u_arr[c_start + 2],
+                                        self.mito_tga_trp,
                                     );
-                                    let aa_a = translate_bases(
+                                    let aa_a = translate_bases_code(
                                         st_anc_arr[c_start],
                                         st_anc_arr[c_start + 1],
                                         st_anc_arr[c_start + 2],
+                                        self.mito_tga_trp,
                                     );
                                     if aa_u != aa_a {
                                         branch_by_child
@@ -7028,25 +7060,29 @@ impl BushwhackerEngine {
                                     let st_v = &node_state[&v];
                                     let st_pu = &node_state[&pu];
                                     let st_pv = &node_state[&pv];
-                                    let aa_u = translate_bases(
+                                    let aa_u = translate_bases_code(
                                         st_u[c_start],
                                         st_u[c_start + 1],
                                         st_u[c_start + 2],
+                                        self.mito_tga_trp,
                                     );
-                                    let aa_v = translate_bases(
+                                    let aa_v = translate_bases_code(
                                         st_v[c_start],
                                         st_v[c_start + 1],
                                         st_v[c_start + 2],
+                                        self.mito_tga_trp,
                                     );
-                                    let aa_pu = translate_bases(
+                                    let aa_pu = translate_bases_code(
                                         st_pu[c_start],
                                         st_pu[c_start + 1],
                                         st_pu[c_start + 2],
+                                        self.mito_tga_trp,
                                     );
-                                    let aa_pv = translate_bases(
+                                    let aa_pv = translate_bases_code(
                                         st_pv[c_start],
                                         st_pv[c_start + 1],
                                         st_pv[c_start + 2],
+                                        self.mito_tga_trp,
                                     );
                                     if aa_u == aa_v && aa_u != aa_pu && aa_v != aa_pv {
                                         w_s *= 4.0;
@@ -7351,14 +7387,30 @@ impl BushwhackerEngine {
                 if is_coding {
                     let c_start = 3 * (s / 3);
                     if c_start + 2 < l {
-                        let aa_u =
-                            translate_bases(st_u[c_start], st_u[c_start + 1], st_u[c_start + 2]);
-                        let aa_pu =
-                            translate_bases(st_pu[c_start], st_pu[c_start + 1], st_pu[c_start + 2]);
-                        let aa_v =
-                            translate_bases(st_v[c_start], st_v[c_start + 1], st_v[c_start + 2]);
-                        let aa_pv =
-                            translate_bases(st_pv[c_start], st_pv[c_start + 1], st_pv[c_start + 2]);
+                        let aa_u = translate_bases_code(
+                            st_u[c_start],
+                            st_u[c_start + 1],
+                            st_u[c_start + 2],
+                            self.mito_tga_trp,
+                        );
+                        let aa_pu = translate_bases_code(
+                            st_pu[c_start],
+                            st_pu[c_start + 1],
+                            st_pu[c_start + 2],
+                            self.mito_tga_trp,
+                        );
+                        let aa_v = translate_bases_code(
+                            st_v[c_start],
+                            st_v[c_start + 1],
+                            st_v[c_start + 2],
+                            self.mito_tga_trp,
+                        );
+                        let aa_pv = translate_bases_code(
+                            st_pv[c_start],
+                            st_pv[c_start + 1],
+                            st_pv[c_start + 2],
+                            self.mito_tga_trp,
+                        );
                         if aa_u != aa_pu && aa_v != aa_pv && aa_u == aa_v {
                             codon_bonus = 19.0_f64.ln() - subst_s;
                         } else if aa_u == aa_pu && aa_v == aa_pv {
@@ -7749,7 +7801,7 @@ impl BushwhackerEngine {
         total_nats
     }
 
-    fn serialize_newick(
+    pub(crate) fn serialize_newick(
         &self,
         adj: &BTreeMap<usize, Vec<usize>>,
         names: &[String],
@@ -8178,7 +8230,7 @@ impl BushwhackerEngine {
 
         let (ti_cost, tv_cost) = self.estimate_subst_surprise(&mat, n, l);
         let (raw_dist_w, raw_tree_w, is_coding) = if self.coding_aware {
-            detect_coding_frame_and_weights(&mat, n, l)
+            detect_coding_frame_and_weights_code(&mat, n, l, self.mito_tga_trp)
         } else {
             (vec![1.0; l], vec![1.0; l], false)
         };
@@ -8387,6 +8439,7 @@ impl BushwhackerEngine {
             runtime_sec,
             site_weights: tree_weights,
             terminal_loads,
+            squint_meta: None,
         })
     }
 }
@@ -10009,7 +10062,9 @@ pub fn discrete_matrix_to_symbol_seqs(cm: &discrete::DiscreteCharacterMatrix) ->
 /// Induce an MDL phylogenetic graph across any supported data modality (`auto`, `nucleotide`,
 /// `protein`, `translate`, `binary`, `discrete`, `ordered`) with full CLI-flag parity
 /// (`no_mult_pen`, `empirical_alpha`, and optional `starting_newick` contraction).
-pub fn infer_any_alignment_with_options_json(
+/// Induce an MDL phylogenetic graph across any supported data modality, including SQUINT
+/// hierarchical `.hnex` archives with optional component/scale/region/taxa slicing.
+pub fn infer_any_alignment_with_squint_options_json(
     input_text: &str,
     data_mode: &str,
     coding_aware: bool,
@@ -10018,7 +10073,83 @@ pub fn infer_any_alignment_with_options_json(
     no_mult_pen: bool,
     empirical_alpha: bool,
     starting_newick: Option<&str>,
+    squint_filters: Option<&squint::SquintFilterOptions>,
 ) -> Result<String, String> {
+    if squint::is_hnex_str(input_text) {
+        let arch = squint::read_hnex_str(input_text)?;
+        let mut engine =
+            BushwhackerEngine::new(coding_aware, detect_shunts, min_shunt_sites.max(1));
+        engine.no_mult_pen = no_mult_pen;
+        engine.empirical_alpha = empirical_alpha;
+        let default_filters = squint::SquintFilterOptions::default();
+        let flt = squint_filters.unwrap_or(&default_filters);
+        let sq_inf =
+            squint::infer_squint_archive(&arch, &engine, data_mode, starting_newick, flt)?;
+
+        let mut comp_vals: Vec<serde_json::Value> = Vec::with_capacity(sq_inf.runs.len());
+        for run in &sq_inf.runs {
+            let mut cv = serde_json::to_value(&run.result).map_err(|e| e.to_string())?;
+            if let Some(cobj) = cv.as_object_mut() {
+                cobj.insert(
+                    "comp_id".to_string(),
+                    serde_json::Value::Number(serde_json::Number::from(run.comp_id)),
+                );
+                cobj.insert(
+                    "alphabet_mode".to_string(),
+                    serde_json::Value::String(run.alphabet_mode.to_string()),
+                );
+                cobj.insert(
+                    "k_states".to_string(),
+                    serde_json::Value::Number(serde_json::Number::from(run.k_states)),
+                );
+                // Provide materialized FASTA text per component so the browser Workbench can
+                // inspect residues and compress `.bwz` directly on any selected component!
+                let mut mat_fa = String::new();
+                for (nm, sq) in run.names.iter().zip(run.materialized_seqs.iter()) {
+                    mat_fa.push('>');
+                    mat_fa.push_str(nm);
+                    mat_fa.push('\n');
+                    mat_fa.push_str(sq);
+                    mat_fa.push('\n');
+                }
+                cobj.insert(
+                    "materialized_fasta".to_string(),
+                    serde_json::Value::String(mat_fa),
+                );
+            }
+            comp_vals.push(cv);
+        }
+
+        // Primary component is either the requested component or the largest component (`runs[0]` / max `n_taxa`)
+        let primary_idx = if flt.component.is_some() {
+            0
+        } else {
+            sq_inf
+                .runs
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, r)| (r.result.n_taxa, r.result.n_sites))
+                .map(|(idx, _)| idx)
+                .unwrap_or(0)
+        };
+        let mut root_val = comp_vals[primary_idx].clone();
+        if let Some(obj) = root_val.as_object_mut() {
+            if comp_vals.len() > 1 {
+                obj.insert(
+                    "components".to_string(),
+                    serde_json::Value::Array(comp_vals),
+                );
+            }
+            if !sq_inf.skipped.is_empty() {
+                obj.insert(
+                    "skipped_components".to_string(),
+                    serde_json::to_value(&sq_inf.skipped).unwrap_or(serde_json::Value::Null),
+                );
+            }
+        }
+        return serde_json::to_string(&root_val).map_err(|e| e.to_string());
+    }
+
     let mode_norm = data_mode.trim().to_ascii_lowercase();
     let mut engine = BushwhackerEngine::new(coding_aware, detect_shunts, min_shunt_sites.max(1));
     engine.no_mult_pen = no_mult_pen;
@@ -10176,6 +10307,32 @@ pub fn infer_any_alignment_with_options_json(
 }
 
 /// Induce an MDL phylogenetic graph across any supported data modality (`auto`, `nucleotide`,
+/// `protein`, `translate`, `binary`, `discrete`, `ordered`) with full CLI-flag parity
+/// (`no_mult_pen`, `empirical_alpha`, and optional `starting_newick` contraction).
+pub fn infer_any_alignment_with_options_json(
+    input_text: &str,
+    data_mode: &str,
+    coding_aware: bool,
+    detect_shunts: bool,
+    min_shunt_sites: usize,
+    no_mult_pen: bool,
+    empirical_alpha: bool,
+    starting_newick: Option<&str>,
+) -> Result<String, String> {
+    infer_any_alignment_with_squint_options_json(
+        input_text,
+        data_mode,
+        coding_aware,
+        detect_shunts,
+        min_shunt_sites,
+        no_mult_pen,
+        empirical_alpha,
+        starting_newick,
+        None,
+    )
+}
+
+/// Induce an MDL phylogenetic graph across any supported data modality (`auto`, `nucleotide`,
 /// `protein`, `translate`, `binary`, `discrete`, `ordered`) from FASTA, PHYLIP, NEXUS, CSV, or TSV
 /// text and return a JSON-serialized `BushwhackerResult` enriched with alphabet metadata.
 pub fn infer_any_alignment_json(
@@ -10205,7 +10362,16 @@ pub fn compress_any_alignment_to_bwz(
 ) -> Result<Vec<u8>, String> {
     let res: BushwhackerResult = serde_json::from_str(result_json)
         .map_err(|e| format!("Invalid BushwhackerResult JSON: {e}"))?;
-    let (names, seqs) = if looks_like_csv_or_tsv_matrix(input_text) {
+    let (names, seqs) = if squint::is_hnex_str(input_text) {
+        let want_prot = serde_json::from_str::<serde_json::Value>(result_json)
+            .ok()
+            .and_then(|v| {
+                v.get("alphabet_mode")
+                    .and_then(|s| s.as_str())
+                    .map(|m| matches!(m, "protein" | "translate"))
+            });
+        squint::materialize_hnex_for_bwz(input_text, &res.names, want_prot)?
+    } else if looks_like_csv_or_tsv_matrix(input_text) {
         let cm = discrete::parse_discrete_str(input_text)?;
         let sqs = discrete_matrix_to_symbol_seqs(&cm);
         (cm.names, sqs)
@@ -10282,6 +10448,77 @@ impl WasmBushwhacker {
             no_mult_pen,
             empirical_alpha,
             start_arg,
+        )
+        .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Induce an MDL phylogenetic graph on a SQUINT `.hnex` archive (or any alignment) with
+    /// explicit component/scale/region/taxa slicing options.
+    pub fn infer_squint_with_options(
+        &self,
+        input_text: &str,
+        data_mode: &str,
+        coding_aware: bool,
+        detect_shunts: bool,
+        min_shunt_sites: usize,
+        no_mult_pen: bool,
+        empirical_alpha: bool,
+        starting_newick: &str,
+        component_id: i32,
+        squint_scale: &str,
+        region_spec: &str,
+        taxa_csv: &str,
+    ) -> Result<String, JsValue> {
+        let start_arg = if starting_newick.trim().is_empty() {
+            None
+        } else {
+            Some(starting_newick)
+        };
+        let comp_opt = if component_id >= 0 {
+            Some(component_id as usize)
+        } else {
+            None
+        };
+        let scale_opt = if squint_scale.trim().is_empty() {
+            None
+        } else {
+            Some(
+                squint::SquintScaleMode::from_cli(squint_scale)
+                    .map_err(|e| JsValue::from_str(&e))?,
+            )
+        };
+        let region_opt = if region_spec.trim().is_empty() {
+            None
+        } else {
+            Some(region_spec.trim().to_string())
+        };
+        let taxa_opt = if taxa_csv.trim().is_empty() {
+            None
+        } else {
+            Some(
+                taxa_csv
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            )
+        };
+        let flt = squint::SquintFilterOptions {
+            component: comp_opt,
+            scale: scale_opt,
+            region: region_opt,
+            taxa: taxa_opt,
+        };
+        infer_any_alignment_with_squint_options_json(
+            input_text,
+            data_mode,
+            coding_aware,
+            detect_shunts,
+            min_shunt_sites,
+            no_mult_pen,
+            empirical_alpha,
+            start_arg,
+            Some(&flt),
         )
         .map_err(|e| JsValue::from_str(&e))
     }

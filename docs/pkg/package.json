@@ -5,7 +5,7 @@
     "Sergei L. Kosakovsky Pond <spond@temple.edu>"
   ],
   "description": "BUSHWHACKER: Bipartition Unification, Shunt Hunting, & Weighted Hub Aggregation via Combinadic Kolmogorov Entropy Reduction",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "repository": {
     "type": "git",

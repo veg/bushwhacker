@@ -1253,8 +1253,8 @@
     </div>
 
     <div class="topbar-actions">
-      <input type="file" id="fileInput" accept=".fa,.fasta,.faa,.fna,.cds,.phy,.phylip,.nex,.nexus,.csv,.tsv,.nwk,.newick,.tre,.txt,.json,.bwz" style="display:none" onchange="handleFileUpload(event)" />
-      <button class="btn pro-top-btn" onclick="document.getElementById('fileInput').click()" title="Upload FASTA, FAA, PHYLIP, NEXUS, CSV/TSV, Newick, JSON, or .bwz">Upload</button>
+      <input type="file" id="fileInput" accept=".fa,.fasta,.faa,.fna,.cds,.phy,.phylip,.nex,.nexus,.hnex,.csv,.tsv,.nwk,.newick,.tre,.txt,.json,.bwz" style="display:none" onchange="handleFileUpload(event)" />
+      <button class="btn pro-top-btn" onclick="document.getElementById('fileInput').click()" title="Upload FASTA, FAA, PHYLIP, NEXUS, SQUINT .hnex, CSV/TSV, Newick, JSON, or .bwz">Upload</button>
       <button class="btn pro-top-btn" onclick="openPasteModal()" title="Paste sequence alignment, character matrix, or Newick">Paste</button>
       <button class="btn pro-top-btn" onclick="openStreamModal()" title="Stream live cohorts from NCBI Entrez, EMBL-EBI ENA, or HTTPS URL">🌐 Fetch</button>
 
@@ -1382,6 +1382,19 @@
       </div>
 
       <button class="btn btn-xs" id="btnStartTreeFlag" onclick="openStartingTreeModal()" title="Optional constraint Newick tree for MDL branch contraction (-t)">-t Tree</button>
+
+      <div class="param-ctrl" id="wrapParamSquintComp" style="display:none;" title="SQUINT homology component selector (--component)">
+        <span class="param-ctrl-lbl">Comp</span>
+        <select id="paramSquintComp" class="param-mini-sel" onchange="onSquintControlChange()"></select>
+      </div>
+
+      <div class="param-ctrl" id="wrapParamSquintScale" style="display:none;" title="SQUINT homology scale policy (--squint-scale)">
+        <span class="param-ctrl-lbl">Scale</span>
+        <select id="paramSquintScale" class="param-mini-sel" onchange="onSquintControlChange()">
+          <option value="all" selected>All Scales</option>
+          <option value="global-core">Global Core</option>
+        </select>
+      </div>
     </div>
 
     <div class="ribbon-group">
@@ -1399,7 +1412,7 @@
   <div id="windowDropOverlay" class="window-drop-overlay" aria-hidden="true">
     <div class="window-drop-card">
       <div style="font-size:15px; font-weight:700; color:var(--accent-primary); margin-bottom:6px;">Drop Alignment or Tree File</div>
-      <div style="font-size:12.5px; color:var(--text-secondary);">Drop FASTA, PHYLIP, NEXUS, CSV/TSV, Newick, or <code>.bwz</code> file to infer tree locally in WebAssembly</div>
+      <div style="font-size:12.5px; color:var(--text-secondary);">Drop FASTA, PHYLIP, NEXUS, SQUINT <code>.hnex</code>, CSV/TSV, Newick, or <code>.bwz</code> file to infer tree locally in WebAssembly</div>
     </div>
   </div>
 
@@ -1412,6 +1425,7 @@
       <div class="guided-stage-bar">
         <div class="guided-stage-left">
           <span id="gDatasetBadge" class="status-badge ref">PRESTIN CDS</span>
+          <select id="gSquintCompSelect" class="param-mini-sel" style="display:none; height:22px; font-size:11px; border:1px solid var(--border-subtle); border-radius:4px; padding:0 4px;" title="Switch SQUINT homology component" onchange="onGuidedSquintCompChange(this.value)"></select>
           <span id="gDeltaNote" class="status-badge warn" style="display:none;">~ Tuned</span>
           <h1 id="gHeadlineVerdict" class="guided-stage-title">Loading example cohort…</h1>
           <span class="guided-kpi-pill" title="Supported internal splits vs. collapsed polytomy hubs">
@@ -2179,6 +2193,8 @@
     let currentDatasetLabel = 'prestin.fasta';
     let currentRawText = '';
     let cohortRev = 0;
+    let activeSquintCompId = -1; // -1 = auto primary component
+    let activeSquintScale = 'all'; // 'all' | 'global-core'
 
     let stage0Data = null;
     const manualTaxonExcluded = new Set();
@@ -2274,8 +2290,9 @@
             resolve({ type: 'cohort_cached' });
           } else if (payload.type === 'infer_alignment') {
             const t0 = performance.now();
-            const jsonStr = typeof fallbackEngine.infer_alignment_with_options === 'function'
-              ? fallbackEngine.infer_alignment_with_options(
+            const isSq = Boolean(payload.isSquint) || typeof payload.componentId === 'number' || Boolean(payload.squintScale);
+            const jsonStr = (isSq && typeof fallbackEngine.infer_squint_with_options === 'function')
+              ? fallbackEngine.infer_squint_with_options(
                   String(payload.fastaText || ''),
                   String(payload.dataMode || 'auto'),
                   Boolean(payload.codingAware),
@@ -2283,15 +2300,30 @@
                   Number(payload.minShuntSites || 4),
                   Boolean(payload.noMultPen),
                   Boolean(payload.empiricalAlpha),
-                  String(payload.startingNewick || '')
+                  String(payload.startingNewick || ''),
+                  typeof payload.componentId === 'number' ? payload.componentId : -1,
+                  String(payload.squintScale || 'all'),
+                  String(payload.regionSpec || ''),
+                  String(payload.taxaCsv || '')
                 )
-              : fallbackEngine.infer_alignment(
-                  String(payload.fastaText || ''),
-                  String(payload.dataMode || 'auto'),
-                  Boolean(payload.codingAware),
-                  Boolean(payload.detectShunts),
-                  Number(payload.minShuntSites || 4)
-                );
+              : (typeof fallbackEngine.infer_alignment_with_options === 'function'
+                ? fallbackEngine.infer_alignment_with_options(
+                    String(payload.fastaText || ''),
+                    String(payload.dataMode || 'auto'),
+                    Boolean(payload.codingAware),
+                    Boolean(payload.detectShunts),
+                    Number(payload.minShuntSites || 4),
+                    Boolean(payload.noMultPen),
+                    Boolean(payload.empiricalAlpha),
+                    String(payload.startingNewick || '')
+                  )
+                : fallbackEngine.infer_alignment(
+                    String(payload.fastaText || ''),
+                    String(payload.dataMode || 'auto'),
+                    Boolean(payload.codingAware),
+                    Boolean(payload.detectShunts),
+                    Number(payload.minShuntSites || 4)
+                  ));
             resolve({ type: 'infer_result', jsonStr, wallMs: performance.now() - t0 });
           } else if (payload.type === 'compress_bwz') {
             resolve({ type: 'compress_bwz_result', bytes: fallbackEngine.compress_bwz(String(payload.fastaText || ''), String(payload.resultJson || '')) });
@@ -2385,11 +2417,105 @@
       return ch;
     }
 
+    function unescapeHnexJS(s) {
+      return String(s || '').replace(/%[0-9A-Fa-f]{2}/g, m => String.fromCharCode(parseInt(m.slice(1), 16)));
+    }
+
+    function parseSquintHnexJS(cleanText, requestedCompId, scaleMode) {
+      const homMatch = cleanText.match(/(?:^|\n)\s*BEGIN\s+HOMOLOGY\s*;([\s\S]*?)(?:\n\s*END\s*;|\s*END\s*;|$)/i);
+      if (!homMatch) return null;
+      const body = homMatch[1];
+      let mode = 'protein', mitoTgaTrp = false;
+      const seqById = new Map();
+      const comps = new Map();
+
+      const parseKv = line => {
+        const t = line.trim().replace(/;\s*$/, '').trim();
+        const sp = t.search(/\s/);
+        if (sp < 0) return { tag: t.toUpperCase(), kv: {} };
+        const tag = t.slice(0, sp).toUpperCase();
+        const kv = {};
+        const re = /([A-Za-z0-9_]+)\s*=\s*(?:"([^"]*)"|(\S+))/g;
+        let m;
+        const rest = t.slice(sp);
+        while ((m = re.exec(rest)) !== null) {
+          kv[m[1]] = m[2] !== undefined ? unescapeHnexJS(m[2]) : m[3];
+        }
+        return { tag, kv };
+      };
+
+      for (const rawLine of body.split('\n')) {
+        const ln = rawLine.trim();
+        if (!ln || ln.startsWith('[')) continue;
+        if (/^END\b/i.test(ln)) break;
+        const { tag, kv } = parseKv(ln);
+        if (tag === 'META') {
+          mode = String(kv.mode || 'protein').toLowerCase();
+          mitoTgaTrp = kv.mito_tga_trp === 'true';
+        } else if (tag === 'SEQ') {
+          seqById.set(Number(kv.id), {
+            id: Number(kv.id), name: kv.name || `Seq_${kv.id}`,
+            comp: Number(kv.comp), local: Number(kv.local),
+            len: Number(kv.len), raw: (kv.raw || '').toUpperCase()
+          });
+        } else if (tag === 'COMP') {
+          const cid = Number(kv.id);
+          const sids = (kv.seq_ids || '').split(',').map(s => s.trim()).filter(Boolean).map(Number);
+          comps.set(cid, { compId: cid, nCols: Number(kv.n_cols || 0), nGlobal: Number(kv.n_global || 0), nClade: Number(kv.n_clade || 0), seqIds: sids, blocks: [] });
+        } else if (tag === 'BLOCK') {
+          const c = comps.get(Number(kv.comp));
+          if (c) {
+            const segs = (kv.segs || '').split(',').map(s => s.trim()).filter(Boolean).map(tok => {
+              const p = tok.split(':').map(Number);
+              return { local: p[0], seqId: p[1], start: p[2], end: p[3] };
+            });
+            c.blocks.push({ id: Number(kv.id), colStart: Number(kv.col_start), colLen: Number(kv.col_len), scale: kv.scale || 'GlobalFine', segs });
+          }
+        }
+      }
+      if (comps.size === 0) return null;
+      const compList = Array.from(comps.values()).sort((a, b) => a.compId - b.compId);
+      let chosen = compList.find(c => c.compId === requestedCompId);
+      if (!chosen) {
+        chosen = compList.slice().sort((a, b) => (b.seqIds.length - a.seqIds.length) || (b.nCols - a.nCols))[0];
+      }
+      const step = mode === 'codon' ? 3 : 1;
+      const compSeqs = chosen.seqIds.map(sid => seqById.get(sid)).filter(Boolean).sort((a, b) => a.local - b.local);
+      const sidToRow = new Map(compSeqs.map((sq, idx) => [sq.id, idx]));
+      const rowChunks = compSeqs.map(() => []);
+      const blocks = chosen.blocks.slice().sort((a, b) => (a.colStart - b.colStart) || (a.id - b.id));
+      for (const blk of blocks) {
+        if (scaleMode === 'global-core' && blk.scale !== 'GlobalFine') continue;
+        for (let off = 0; off < blk.colLen; off++) {
+          const rowTok = new Array(compSeqs.length).fill('-'.repeat(step));
+          for (const seg of blk.segs) {
+            const rIdx = sidToRow.get(seg.seqId);
+            if (rIdx !== undefined) {
+              const b0 = (seg.start + off) * step;
+              rowTok[rIdx] = compSeqs[rIdx].raw.slice(b0, b0 + step) || '-'.repeat(step);
+            }
+          }
+          for (let r = 0; r < compSeqs.length; r++) rowChunks[r].push(rowTok[r]);
+        }
+      }
+      const names = compSeqs.map(s => s.name);
+      const seqs = rowChunks.map(ch => ch.join(''));
+      return {
+        format: 'HNEX', names, seqs, featureNames: [],
+        squintMode: mode, mitoTgaTrp, activeCompId: chosen.compId,
+        squintComponents: compList.map(c => ({ compId: c.compId, nTaxa: c.seqIds.length, nCols: c.nCols, nGlobal: c.nGlobal, nClade: c.nClade }))
+      };
+    }
+
     function detectFormatAndParseAlignment(rawText) {
       const clean = String(rawText || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
       if (!clean) throw new Error('Empty alignment input.');
       if (clean.startsWith('(') && clean.endsWith(';')) {
         return { format: 'NEWICK', newick: clean, names: [], seqs: [], featureNames: [] };
+      }
+      if (/(?:^|\n)\s*BEGIN\s+HOMOLOGY\s*;/i.test(clean)) {
+        const hnexParsed = parseSquintHnexJS(clean, activeSquintCompId, activeSquintScale);
+        if (hnexParsed && hnexParsed.names.length > 0) return hnexParsed;
       }
       if (/^#NEXUS/i.test(clean) || /BEGIN\s+(DATA|CHARACTERS|TREES)/i.test(clean)) {
         const m = clean.match(/\bMATRIX\b([\s\S]*?);/i);
@@ -2523,11 +2649,12 @@
       return 'nucleotide';
     }
 
-    function translateCdsSeqJS(ntSeq) {
+    function translateCdsSeqJS(ntSeq, mitoTgaTrp = false) {
       const aa = [];
       for (let k = 0; k + 2 < ntSeq.length; k += 3) {
         const c3 = ntSeq.slice(k, k + 3);
         if (c3 === '---' || c3.includes('?')) aa.push('-');
+        else if (mitoTgaTrp && c3 === 'TGA') aa.push('W');
         else { const r = GENETIC_CODE[c3] || 'X'; aa.push(r === '*' ? '-' : r); }
       }
       return aa.join('');
@@ -2585,7 +2712,9 @@
         return;
       }
 
-      const autoKind = autoDetectAlphabetKindJS(parsed.seqs, Boolean(parsed.isCsvMatrix));
+      const autoKind = parsed.format === 'HNEX'
+        ? (parsed.squintMode === 'protein' ? 'protein' : 'nucleotide')
+        : autoDetectAlphabetKindJS(parsed.seqs, Boolean(parsed.isCsvMatrix));
       let effectiveMode = activeParams.dataMode === 'auto' ? autoKind : activeParams.dataMode;
       if (effectiveMode === 'translate' && autoKind === 'protein') effectiveMode = 'protein';
 
@@ -2602,7 +2731,7 @@
       const rawInputSeqs = harmonizeLengths(parsed.seqs, isNuc || effectiveMode === 'translate');
       let seqs = rawInputSeqs;
       if (effectiveMode === 'translate') {
-        seqs = rawInputSeqs.map(translateCdsSeqJS);
+        seqs = rawInputSeqs.map(s => translateCdsSeqJS(s, Boolean(parsed.mitoTgaTrp)));
         if (seqs.length > 0 && seqs[0].length > 1 && seqs.every(s => s.endsWith('-'))) {
           seqs = seqs.map(s => s.slice(0, -1));
         }
@@ -2719,9 +2848,61 @@
         names, seqs, rawInputSeqs, nTaxa: N, nSites: L, isCoding,
         parsimonyInformativeCount: parsInf, lEff,
         rawNats: N * L * lnK, starNats: L * lnK + starMut * (substCost + 1.4),
-        siteEntropy, siteWeights, posVarCounts: posVar, taxaRecords
+        siteEntropy, siteWeights, posVarCounts: posVar, taxaRecords,
+        squintComponents: parsed.squintComponents || null,
+        activeCompId: typeof parsed.activeCompId === 'number' ? parsed.activeCompId : -1,
+        squintMode: parsed.squintMode || null,
+        mitoTgaTrp: Boolean(parsed.mitoTgaTrp)
       };
+      syncSquintControlsUI();
     }
+
+    function syncSquintControlsUI() {
+      const isSq = stage0Data && stage0Data.format === 'HNEX';
+      const comps = (isSq && stage0Data.squintComponents) ? stage0Data.squintComponents : [];
+      const wrapComp = document.getElementById('wrapParamSquintComp');
+      const wrapScale = document.getElementById('wrapParamSquintScale');
+      const selComp = document.getElementById('paramSquintComp');
+      const selScale = document.getElementById('paramSquintScale');
+      const gSelComp = document.getElementById('gSquintCompSelect');
+      if (wrapScale) wrapScale.style.display = isSq ? 'inline-flex' : 'none';
+      if (selScale) selScale.value = activeSquintScale;
+      if (wrapComp) wrapComp.style.display = (isSq && comps.length > 1) ? 'inline-flex' : 'none';
+      if (selComp && comps.length > 0) {
+        selComp.innerHTML = comps.map(c => `<option value="${c.compId}">C${c.compId} (${c.nTaxa}×${c.nCols})</option>`).join('');
+        selComp.value = String(stage0Data.activeCompId >= 0 ? stage0Data.activeCompId : comps[0].compId);
+      }
+      if (gSelComp) {
+        if (isSq && comps.length > 1) {
+          gSelComp.style.display = 'inline-block';
+          gSelComp.innerHTML = comps.map(c => `<option value="${c.compId}">Comp ${c.compId} (N=${c.nTaxa})</option>`).join('');
+          gSelComp.value = String(stage0Data.activeCompId >= 0 ? stage0Data.activeCompId : comps[0].compId);
+        } else {
+          gSelComp.style.display = 'none';
+        }
+      }
+    }
+
+    window.onSquintControlChange = async function() {
+      const selComp = document.getElementById('paramSquintComp');
+      const selScale = document.getElementById('paramSquintScale');
+      if (selComp && selComp.value !== '') activeSquintCompId = parseInt(selComp.value, 10);
+      if (selScale && selScale.value) activeSquintScale = selScale.value;
+      manualTaxonExcluded.clear();
+      cohortRev++;
+      computeStage0QA();
+      await runFullInferencePipeline(false);
+    };
+
+    window.onGuidedSquintCompChange = async function(val) {
+      activeSquintCompId = parseInt(val, 10);
+      const selComp = document.getElementById('paramSquintComp');
+      if (selComp) selComp.value = String(activeSquintCompId);
+      manualTaxonExcluded.clear();
+      cohortRev++;
+      computeStage0QA();
+      await runFullInferencePipeline(false);
+    };
 
     function buildCuratedInputText() {
       if (!stage0Data || !stage0Data.taxaRecords) return '';
@@ -2761,10 +2942,16 @@
         return;
       }
 
-      const curatedText = buildCuratedInputText();
-      const admitted = stage0Data.taxaRecords.filter(r => !manualTaxonExcluded.has(r.index)).length;
-      if (admitted < 3) { showToast('At least 3 admitted taxa required.'); return; }
-      currentCuratedFasta = curatedText;
+      const isSquint = stage0Data.format === 'HNEX';
+      const curatedText = isSquint ? currentRawText : buildCuratedInputText();
+      const admittedRecords = stage0Data.taxaRecords.filter(r => !manualTaxonExcluded.has(r.index) && !(activeParams.dedupTaxa && r.duplicateOf));
+      const admitted = admittedRecords.length;
+      if (admitted < 1) { showToast('At least 1 admitted taxon required.'); return; }
+      if (!isSquint && admitted < 3) { showToast('At least 3 admitted taxa required.'); return; }
+      currentCuratedFasta = isSquint ? buildCuratedInputText() : curatedText;
+      const squintTaxaCsv = (isSquint && admitted < stage0Data.taxaRecords.length)
+        ? admittedRecords.map(r => r.name).join(',')
+        : '';
 
       document.getElementById('wasmLed').className = 'status-dot busy';
       document.getElementById('topProgressTrack').classList.add('running');
@@ -2784,11 +2971,18 @@
           minShuntSites: Number(activeParams.minShuntSites || 4),
           noMultPen: Boolean(activeParams.noMultPen),
           empiricalAlpha: Boolean(activeParams.empiricalAlpha),
-          startingNewick: String(activeParams.startingNewick || '')
+          startingNewick: String(activeParams.startingNewick || ''),
+          isSquint,
+          componentId: isSquint ? Number(stage0Data.activeCompId) : -1,
+          squintScale: isSquint ? activeSquintScale : '',
+          taxaCsv: squintTaxaCsv
         });
         lastComputeMs = msg.wallMs || 25;
         currentResultJsonStr = msg.jsonStr;
         currentResult = JSON.parse(msg.jsonStr);
+        if (isSquint && currentResult.materialized_fasta) {
+          currentCuratedFasta = currentResult.materialized_fasta;
+        }
 
         buildTreeFromBushwhackerResult(currentResult);
         computeExactSiteEvidenceProfiles();
@@ -3154,13 +3348,20 @@
       });
 
       // 3. POLYTOMY HUBS
+      const sqPolyList = (r.squint_meta && Array.isArray(r.squint_meta.polytomy_diagnostics))
+        ? r.squint_meta.polytomy_diagnostics : [];
       allTreeNodes.filter(nd => !nd.isLeaf && nd.degree >= 4).forEach((nd) => {
         const minSplitReq = calcSplitTopoCostJS(2, Math.max(2, nd.degree - 2)) + Math.log(2);
         const suppressedSplits = nd.degree - 3;
+        const sqDiag = sqPolyList.find(d => d.hub_node === nd.id) || null;
+        const isHorizonSat = sqDiag && sqDiag.classification === 'horizon_saturated';
+        const polyTag = sqDiag
+          ? (isHorizonSat ? `horizon-saturated (${sqDiag.spanning_bubbles} bubble${sqDiag.spanning_bubbles === 1 ? '' : 's'}, ${sqDiag.bubble_token_span} tok)` : 'data-starved (collinear)')
+          : null;
         const gates = [
           { code: 'G1', title: 'Outward Hub Degree', status: 'pass', observed: `d = ${nd.degree}-way radiation`, threshold: `${nd.leafCount} descendant tips` },
           { code: 'G2', title: 'Split Entry Barrier', status: 'pass', observed: `Requires >= +${minSplitReq.toFixed(2)} nats`, threshold: 'L_topo(2, d-2) + ln 2' },
-          { code: 'G3', title: 'Hallucination Prevented', status: 'warn', observed: `${suppressedSplits} zero-branch stems pruned`, threshold: 'Contracted vs binary ladder' },
+          { code: 'G3', title: sqDiag ? 'SQUINT Horizon Cause' : 'Hallucination Prevented', status: 'warn', observed: polyTag ? polyTag : `${suppressedSplits} zero-branch stems pruned`, threshold: sqDiag ? (isHorizonSat ? 'Diverged past homology horizon' : 'Zero spanning horizon bubbles') : 'Contracted vs binary ladder' },
           { code: 'G4', title: 'Hub Anchor P_local', status: nd.mdlSupport >= pFloor ? 'pass' : 'warn', observed: `Parent P = ${(nd.mdlSupport * 100).toFixed(1)}%`, threshold: `Gate >= ${(pFloor * 100).toFixed(0)}%` }
         ];
         records.push({
@@ -3168,17 +3369,18 @@
           baselineKey: `POLY:${nd.rawLabel}:${nd.degree}`,
           kind: 'POLYTOMY',
           label: `◆ ${nd.rawLabel}`,
-          scope: `${nd.degree}-way polytomy · ${summarizeCladeScope(nd, 2)}`,
+          scope: `${nd.degree}-way polytomy${polyTag ? ' · ' + polyTag : ''} · ${summarizeCladeScope(nd, 2)}`,
           cladeTag: nd.cladeGroup || '',
           canonical: `POLY(d=${nd.degree},${nd.leafCount}tips)`,
-          verdict: { cls: 'warn', label: `HUB d=${nd.degree} ~` },
+          verdict: { cls: 'warn', label: sqDiag ? (isHorizonSat ? `HORIZON d=${nd.degree}` : `STARVED d=${nd.degree}`) : `HUB d=${nd.degree} ~` },
           gates,
           metricPrimary: `${nd.degree}-way hub`,
-          metricSecondary: `Tax +${minSplitReq.toFixed(2)} nats`,
+          metricSecondary: sqDiag ? (isHorizonSat ? `${sqDiag.spanning_bubbles} bubble(s)` : '0 bubbles') : `Tax +${minSplitReq.toFixed(2)} nats`,
           sortScore: 20000 + nd.degree * 10 + nd.leafCount,
           sites: [],
           node: nd,
-          minSplitReq
+          minSplitReq,
+          squintDiag: sqDiag
         });
       });
 
@@ -4151,6 +4353,18 @@
     }
 
     function buildLandmarksList(L) {
+      const sqLm = currentResult && currentResult.squint_meta && currentResult.squint_meta.landmarks;
+      if (Array.isArray(sqLm) && sqLm.length > 0) {
+        const maxEnd = Math.max(...sqLm.map(x => x.end_site));
+        if (Math.abs(maxEnd - L) <= 3) {
+          return sqLm.map(lm => ({
+            start: Math.max(0, lm.start_site - 1),
+            end: Math.min(L, lm.end_site),
+            label: lm.label,
+            color: lm.scale === 'GlobalFine' ? '#DCFCE7' : (lm.scale === 'CladeLocalFine' ? '#FEF3C7' : '#E2E8F0')
+          }));
+        }
+      }
       const featNames = (currentResult && currentResult.feature_names) || (stage0Data && stage0Data.featureNames) || [];
       if (featNames && featNames.length === L && L <= 64) {
         return featNames.slice(0, L).map((fn, i) => ({ start: i, end: i + 1, label: fn, color: i % 2 === 0 ? '#E2E8F0' : '#DBEAFE' }));
@@ -4453,7 +4667,10 @@
         const b = rec.branch;
         detailHtml = `<div class="mono" style="font-size:11.5px; color:var(--text-primary); font-weight:600;">+${b.mdl_gain_nats.toFixed(2)} nats · P_local = ${(b.mdl_support * 100).toFixed(2)}% · m_e = ${b.mutation_count.toFixed(1)}</div>`;
       } else if (rec.kind === 'POLYTOMY' && rec.node) {
-        detailHtml = `<div class="mono" style="font-size:11.5px; color:var(--text-primary); font-weight:600;">${rec.node.degree}-way polytomy hub (${rec.node.degree - 3} unsupported stems collapsed)</div>`;
+        const sqNote = rec.squintDiag
+          ? `<div class="mono" style="font-size:11px; color:var(--text-secondary);">SQUINT: ${rec.squintDiag.classification === 'horizon_saturated' ? `horizon-saturated (${rec.squintDiag.spanning_bubbles} bubble(s), ${rec.squintDiag.bubble_token_span} tokens)` : 'data-starved (collinear homology, insufficient mutations)'}</div>`
+          : '';
+        detailHtml = `<div class="mono" style="font-size:11.5px; color:var(--text-primary); font-weight:600;">${rec.node.degree}-way polytomy hub (${rec.node.degree - 3} unsupported stems collapsed)</div>${sqNote}`;
       } else {
         detailHtml = `<div class="mono" style="font-size:11px; color:var(--text-secondary);">${escapeHtml(rec.metricPrimary)} · ${escapeHtml(rec.metricSecondary)}</div>`;
       }
@@ -4630,6 +4847,12 @@
       else if (Number(activeParams.minShuntSites) !== 2) parts.push(`--min-shunt-sites ${activeParams.minShuntSites}`);
       if (activeParams.empiricalAlpha) parts.push('--empirical-alpha');
       if (activeParams.noMultPen) parts.push('--no-mult-pen');
+      if (stage0Data && stage0Data.format === 'HNEX') {
+        if (stage0Data.squintComponents && stage0Data.squintComponents.length > 1 && stage0Data.activeCompId >= 0) {
+          parts.push(`--component ${stage0Data.activeCompId}`);
+        }
+        if (activeSquintScale === 'global-core') parts.push('--squint-scale global-core');
+      }
       if (activeParams.startingNewick) parts.push('-t constraint.nwk');
       parts.push('-o tree.nwk -j audit.json -T 1');
       return parts.join(' ');
@@ -4825,6 +5048,8 @@
     async function loadRawCohortText(rawText, label) {
       currentRawText = rawText;
       currentDatasetLabel = label;
+      activeSquintCompId = -1;
+      activeSquintScale = 'all';
       cohortRev++;
       manualTaxonExcluded.clear();
       baselineCallMap = null;
@@ -4847,6 +5072,10 @@
 
     async function processUploadedFileObject(file) {
       if (!file) return;
+      if (file.name.toLowerCase().endsWith('.hdb')) {
+        showToast("SQUINT .hdb SQLite archives run on CLI ('bushwhacker --features sqlite') or convert via 'squint convert in.hdb -o out.hnex'.");
+        return;
+      }
       if (file.name.toLowerCase().endsWith('.bwz')) {
         try {
           document.getElementById('wasmLed').className = 'status-dot busy';
