@@ -53,6 +53,28 @@ jobs:
           sccache: "true"
           manylinux: auto
       - name: Smoke test wheel
+        # DELIBERATE SKIP — macos-latest/x86_64 cross-build only.
+        #
+        # GitHub's macos-latest image runs on arm64 (Apple Silicon), so the
+        # x86_64 wheel produced here is a pure cross-compile: maturin-action
+        # installs the x86_64-apple-darwin Rust target and the build works,
+        # but the wheel is tagged macosx_*_x86_64 while the runner's Python
+        # only accepts macosx_*_arm64 wheels. `pip install` therefore fails
+        # with "not a supported wheel on this platform", and even a forced
+        # install could not run without Rosetta 2 (absent on CI images).
+        #
+        # The x86_64 wheel is still built, uploaded, and published — Intel
+        # Mac users need it. What we lose is only install verification on
+        # this one artifact; the same code path is smoke-tested natively on
+        # the four other matrix jobs. This was the sole failing job of the
+        # bushwhacker-v0.1.0 publish run (2026-12-04).
+        #
+        # To remove this skip later, either:
+        #   - switch this entry to `target: universal2-apple-darwin` (one fat
+        #     wheel; the smoke test then runs the arm64 slice natively), or
+        #   - move x86_64 builds to a deprecated-path Intel runner
+        #     (macos-13) — check GitHub's runner retirement status first.
+        if: ${{ !(matrix.os == 'macos-latest' && matrix.target == 'x86_64') }}
         shell: bash
         run: |
           python3 -m venv .smoke || python -m venv .smoke
@@ -99,7 +121,14 @@ jobs:
           merge-multiple: true
       - name: List distributions
         run: ls -l dist/
-        # NOTE: requires a trusted publisher registered on the
-        # `bushwhacker` PyPI project for this repo/workflow file.
+      - name: Validate distributions
+        run: |
+          python3 -m venv .twine
+          .twine/bin/pip install --upgrade twine
+          .twine/bin/twine check dist/*
+          rm -rf .twine
+      # Requires the OIDC trusted publisher registered on the `bushwhacker`
+      # PyPI project for repo veg/bushwhacker + this workflow file. Tags must
+      # be pushed to upstream; a tag on a fork will not match the publisher.
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
