@@ -116,6 +116,8 @@ inference. Sequence-format 0/1 or 0..K-1 alignments route to the discrete
 engine automatically. `--decompress` accepts only `-o/--out-newick` (to extract
 the embedded tree); inference and other output flags are rejected in that mode.
 
+**Opt-in `--window-spr` (v0.2.1):** Inspired by the coarse-to-fine condensed-subtree windowing strategy of **VecME** (Bhatt et al., *Vectorised tree search for evolutionary inference of millions of sequences*, bioRxiv [`10.64898/2026.12.14.773891v1`](https://doi.org/10.64898/2026.12.14.773891v1), 2026), `--window-spr` adds an overlapping multi-scale condensed-subtree SPR pyramid (`M = 160 → 80 → 48`) for large nucleotide trees (`N > 4,096`). Unlike VecME's pairwise Balanced Minimum Evolution (BME) objective, BUSHWHACKER summarizes each condensed clade by its exact `GTR+CAT8` Felsenstein conditional likelihood vector, scores all-edge window regrafts in $O(M)$ via Chapman–Kolmogorov semigroup DFS, and retains bootstrap-free MDL polytomy contraction downstream. Kept opt-in (off by default) for full backward compatibility.
+
 ### Example: Mammalian *Prestin* (`data/specimens/prestin.fasta`, 116 Mammals, 2,235 bp)
 
 ```bash

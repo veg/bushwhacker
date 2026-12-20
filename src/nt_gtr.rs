@@ -681,6 +681,22 @@ struct NtSprTask {
 
 /// Condensed-subtree window on an unrooted binary tree: `M` boundary super-leaves
 /// `(ext_node, win_internal_node)` surrounding `M - 2` internal nodes.
+///
+/// Algorithmic credit & relationship to VecME (Bhatt et al., 2026, "Vectorised tree search
+/// for evolutionary inference of millions of sequences", bioRxiv 10.64898/2026.12.14.773891v1):
+/// - **Shared idea:** Decomposing a large tree into coarse-to-fine overlapping windows of
+///   condensed subtrees ("super-leaves") so that macro-clades and misplaced taxa can jump
+///   across bucket boundaries in a single pass rather than getting trapped in radius-1/2 local
+///   minima, while batching independent rearrangements across windows.
+/// - **Key differences in BUSHWHACKER (`--window-spr`):**
+///   1. *Exact `GTR+CAT8` Felsenstein likelihood* instead of pairwise Balanced Minimum Evolution
+///      (BME): each condensed boundary clade is summarized by its exact marginal Felsenstein
+///      conditional likelihood vector (zero 64-representative distance approximation).
+///   2. *$O(M)$ Chapman–Kolmogorov semigroup DFS scoring* (`P(t_au + t_bu) v_b = P(t_au) m_{b->u}`)
+///      to evaluate regrafting each boundary super-leaf onto every other edge in the window.
+///   3. *MDL polytomy contraction & bootstrap-free `P_local` support* retained downstream:
+///      unsupported binary splits are still collapsed into calibrated hubs rather than forcing
+///      a binary tree and requiring Felsenstein bootstrapping.
 struct NtCondensedWindow {
     internal_set: HashSet<usize>,
     /// Boundary edges `(ext, win)` where `win` is inside the window and `ext` is outside.

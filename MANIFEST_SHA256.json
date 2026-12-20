@@ -1,7 +1,7 @@
 {
   "package": "bushwhacker_science_zenodo_v1.0",
   "total_files": 528,
-  "total_bytes": 92590751,
+  "total_bytes": 92592920,
   "files": {
     ".github/workflows/publish-python.yml": {
       "bytes": 3219,
@@ -21,11 +21,11 @@
     },
     "Cargo.lock": {
       "bytes": 5748,
-      "sha256": "dbe37b1fae73899de9bd1c70cf9add0d665041505e92c0ec0903cb6708b6aad4"
+      "sha256": "f51ccef50e971d4c090f0857cf7779ab206a66993019dd8fd03c4ce54f9a50f7"
     },
     "Cargo.toml": {
       "bytes": 869,
-      "sha256": "742dc9d6c22fc617eb53cc62acb077f5bc96ca0dc97f20cd49a4447d50640d69"
+      "sha256": "d74adfd6e4052bb78024d9da47bcaf3ff513b5d9a630ea70e46c0295cbf5c861"
     },
     "DATA_SOURCES.md": {
       "bytes": 6719,
@@ -36,8 +36,8 @@
       "sha256": "2541240f6ae94575d0c5cc5cd3f64c43876145208094f27be595f8737e63d61f"
     },
     "README.md": {
-      "bytes": 19508,
-      "sha256": "a2a433f4f744b7ba187eec2d1c027d60dba382f323dae078948889a2f7a697de"
+      "bytes": 20346,
+      "sha256": "a9b5fc37938b9bcef8be2ea42a927eaa1ccccf2befb88079dd194582b0366ece"
     },
     "data/DATA_MANIFEST.json": {
       "bytes": 26471,
@@ -593,7 +593,7 @@
     },
     "docs/pkg/package.json": {
       "bytes": 593,
-      "sha256": "53a289dfc063272f600ce283ac4f621e6659d15e44e159188e80ba0cf8780d90"
+      "sha256": "93077d412f3755e8c0cad4823f2db118ef5e39924d40fdef4c9dede05842d454"
     },
     "docs/worker.js": {
       "bytes": 4112,
@@ -2104,8 +2104,8 @@
       "sha256": "c19d4343f231f986689b77b4a17233934afc9b1b35616fa0afe0de5745723a12"
     },
     "src/nt_gtr.rs": {
-      "bytes": 96005,
-      "sha256": "9920f69d70862e897baa71a05d468968b24454f56859c63646a6ae5be09f6743"
+      "bytes": 97336,
+      "sha256": "b7caadbc3a96d469a31b44438e0726a046b30d88cd3415f64b8f7a567c06063b"
     },
     "src/protein.rs": {
       "bytes": 237344,
