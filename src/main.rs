@@ -51,6 +51,8 @@ fn print_usage(prog: &str) {
            --min-shunt-sites <N>        Minimum parallel mutations to evaluate a shunt (default: 2)\n  \
            --no-mult-pen                Ablation: omit Rissanen branch multiplicity penalty\n  \
            --empirical-alpha            Ablation: estimate Gamma(alpha, alpha) rate shape from Fitch steps\n  \
+           --window-spr                 Opt-in: multi-scale condensed-subtree windowed GTR+CAT8 SPR\n  \
+                                         refinement for large nucleotide trees (default: off)\n  \
            --component <ID>             SQUINT: run specific homology component ID (default: all)\n  \
            --squint-scale <SCALE>       SQUINT: 'all' (GlobalFine + CladeLocalFine) or 'global-core'\n  \
            --region <SPEC>              SQUINT: slice columns (START-END, SEQ:START-END, nt:SEQ:START-END)\n  \
@@ -85,6 +87,7 @@ fn discrete_ignored_flag(
     no_coding: bool,
     no_mult_pen: bool,
     empirical_alpha: bool,
+    window_spr: bool,
 ) -> Option<&'static str> {
     [
         ("--protein", force_protein),
@@ -92,6 +95,7 @@ fn discrete_ignored_flag(
         ("--no-coding", no_coding),
         ("--no-mult-pen", no_mult_pen),
         ("--empirical-alpha", empirical_alpha),
+        ("--window-spr", window_spr),
     ]
     .into_iter()
     .find(|(_, set)| *set)
@@ -104,6 +108,7 @@ fn reject_discrete_ignored_flags(
     no_coding: bool,
     no_mult_pen: bool,
     empirical_alpha: bool,
+    window_spr: bool,
 ) {
     if let Some(flag) = discrete_ignored_flag(
         force_protein,
@@ -111,6 +116,7 @@ fn reject_discrete_ignored_flags(
         no_coding,
         no_mult_pen,
         empirical_alpha,
+        window_spr,
     ) {
         eprintln!(
             "Error: {flag} applies only to the nucleotide/protein MDL engines \
@@ -407,6 +413,7 @@ fn main() {
     let mut min_shunt_sites_set = false;
     let mut no_mult_pen = false;
     let mut empirical_alpha = false;
+    let mut window_spr = false;
     let mut num_threads: Option<usize> = None;
     let mut squint_filters = SquintFilterOptions::default();
 
@@ -498,6 +505,9 @@ fn main() {
             }
             "--empirical-alpha" => {
                 empirical_alpha = true;
+            }
+            "--window-spr" => {
+                window_spr = true;
             }
             "--component" => {
                 i += 1;
@@ -615,6 +625,7 @@ fn main() {
             ("--min-shunt-sites", min_shunt_sites_set),
             ("--no-mult-pen", no_mult_pen),
             ("--empirical-alpha", empirical_alpha),
+            ("--window-spr", window_spr),
             ("--component", squint_filters.component.is_some()),
             ("--squint-scale", squint_filters.scale.is_some()),
             ("--region", squint_filters.region.is_some()),
@@ -636,6 +647,7 @@ fn main() {
             no_coding,
             no_mult_pen,
             empirical_alpha,
+            window_spr,
         );
     }
 
@@ -689,6 +701,7 @@ fn main() {
     engine.discrete_mode = discrete_mode;
     engine.no_mult_pen = no_mult_pen;
     engine.empirical_alpha = empirical_alpha;
+    engine.window_spr = window_spr;
 
     // The contract-tree input is shared by every inference path below; read it
     // once instead of duplicating the load in each branch.
@@ -850,6 +863,7 @@ fn main() {
                         no_coding,
                         no_mult_pen,
                         empirical_alpha,
+                        window_spr,
                     );
                     let cm = parse_discrete_str(&input_text).unwrap_or_else(|e| {
                         eprintln!("Error reading discrete character matrix '{fasta}': {e}");
@@ -890,6 +904,7 @@ fn main() {
                             no_coding,
                             no_mult_pen,
                             empirical_alpha,
+                            window_spr,
                         );
                         let cm = encode_discrete_sequences(&nms, &sqs).unwrap_or_else(|e| {
                             eprintln!("Error encoding discrete characters in '{fasta}': {e}");

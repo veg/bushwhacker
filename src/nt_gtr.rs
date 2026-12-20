@@ -9,7 +9,7 @@
 //!   3. Vectorized 64-site `SoA` (`[[f32; 64]; 4]`) `NNI + LeafMLE + SPR2 + NNI` topology and
 //!      branch-length optimization with exact Rissanen Fisher-information MDL contraction support.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
@@ -679,6 +679,265 @@ struct NtSprTask {
     e_right: usize,
 }
 
+/// Condensed-subtree window on an unrooted binary tree: `M` boundary super-leaves
+/// `(ext_node, win_internal_node)` surrounding `M - 2` internal nodes.
+struct NtCondensedWindow {
+    internal_set: HashSet<usize>,
+    /// Boundary edges `(ext, win)` where `win` is inside the window and `ext` is outside.
+    boundary_edges: Vec<(usize, usize)>,
+}
+
+/// Find the deterministic tree centroid internal node (minimizing maximum component leaf count)
+/// and compute rooted subtree leaf sizes relative to that centroid.
+fn nt_find_centroid_and_sizes(
+    adj: &BTreeMap<usize, Vec<usize>>,
+    n: usize,
+) -> (usize, HashMap<usize, usize>, HashMap<usize, usize>) {
+    let root0 = adj
+        .iter()
+        .find(|(&u, nbs)| u >= n && nbs.len() == 3)
+        .map(|(&u, _)| u)
+        .unwrap_or(n);
+    let mut order = vec![root0];
+    let mut parent: HashMap<usize, usize> = HashMap::with_capacity(2 * n);
+    let mut head = 0usize;
+    while head < order.len() {
+        let u = order[head];
+        head += 1;
+        if let Some(nbs) = adj.get(&u) {
+            for &nb in nbs {
+                if nb != root0 && !parent.contains_key(&nb) {
+                    parent.insert(nb, u);
+                    order.push(nb);
+                }
+            }
+        }
+    }
+    let mut sub_sz: HashMap<usize, usize> = HashMap::with_capacity(2 * n);
+    for &u in order.iter().rev() {
+        if u < n {
+            sub_sz.insert(u, 1);
+        } else {
+            let p_opt = parent.get(&u).copied();
+            let mut s = 0usize;
+            if let Some(nbs) = adj.get(&u) {
+                for &nb in nbs {
+                    if Some(nb) != p_opt {
+                        s += sub_sz.get(&nb).copied().unwrap_or(0);
+                    }
+                }
+            }
+            sub_sz.insert(u, s);
+        }
+    }
+    let total = sub_sz.get(&root0).copied().unwrap_or(n);
+    let mut best_u = root0;
+    let mut best_max = usize::MAX;
+    for &u in &order {
+        if u < n {
+            continue;
+        }
+        let p_opt = parent.get(&u).copied();
+        let mut mx = total.saturating_sub(sub_sz.get(&u).copied().unwrap_or(0));
+        if let Some(nbs) = adj.get(&u) {
+            for &nb in nbs {
+                if Some(nb) != p_opt {
+                    mx = mx.max(sub_sz.get(&nb).copied().unwrap_or(0));
+                }
+            }
+        }
+        if mx < best_max || (mx == best_max && u < best_u) {
+            best_max = mx;
+            best_u = u;
+        }
+    }
+    (best_u, parent, sub_sz)
+}
+
+/// Extract a connected condensed-subtree window of up to `target_m` boundary super-leaves
+/// around `seed_internal`. When `coarse_by_size` is true, greedily expands the frontier
+/// edge with the largest outside clade size (global coarse backbone); otherwise expands
+/// in deterministic BFS order (balanced local/intermediate neighborhood).
+fn nt_extract_condensed_window(
+    adj: &BTreeMap<usize, Vec<usize>>,
+    n: usize,
+    seed_internal: usize,
+    target_m: usize,
+    coarse_by_size: bool,
+    parent_ref: &HashMap<usize, usize>,
+    sub_sz_ref: &HashMap<usize, usize>,
+) -> Option<NtCondensedWindow> {
+    let seed_nbs = adj.get(&seed_internal)?;
+    if seed_internal < n || seed_nbs.len() != 3 {
+        return None;
+    }
+    let edge_outside_sz = |ext: usize, win: usize| -> usize {
+        if ext < n {
+            return 1;
+        }
+        if parent_ref.get(&ext).copied() == Some(win) {
+            sub_sz_ref.get(&ext).copied().unwrap_or(1)
+        } else {
+            n.saturating_sub(sub_sz_ref.get(&win).copied().unwrap_or(1))
+        }
+    };
+
+    let mut internal_set: HashSet<usize> = HashSet::with_capacity(target_m);
+    internal_set.insert(seed_internal);
+    let mut frontier: Vec<(usize, usize)> = seed_nbs
+        .iter()
+        .copied()
+        .map(|nb| (nb, seed_internal))
+        .collect();
+    frontier.sort_unstable();
+
+    while frontier.len() < target_m {
+        let pick_idx = if coarse_by_size {
+            frontier
+                .iter()
+                .enumerate()
+                .filter(|(_, &(ext, _))| {
+                    ext >= n
+                        && !internal_set.contains(&ext)
+                        && adj.get(&ext).map(|v| v.len()).unwrap_or(0) == 3
+                })
+                .max_by(|(_, &(e1, w1)), (_, &(e2, w2))| {
+                    edge_outside_sz(e1, w1)
+                        .cmp(&edge_outside_sz(e2, w2))
+                        .then_with(|| e2.cmp(&e1))
+                        .then_with(|| w2.cmp(&w1))
+                })
+                .map(|(i, _)| i)
+        } else {
+            frontier.iter().position(|&(ext, _)| {
+                ext >= n
+                    && !internal_set.contains(&ext)
+                    && adj.get(&ext).map(|v| v.len()).unwrap_or(0) == 3
+            })
+        };
+        let Some(idx) = pick_idx else {
+            break;
+        };
+        let (ext, win) = frontier.remove(idx);
+        internal_set.insert(ext);
+        let mut new_ch: Vec<usize> = adj[&ext]
+            .iter()
+            .copied()
+            .filter(|&nb| nb != win)
+            .collect();
+        new_ch.sort_unstable();
+        for ch in new_ch {
+            frontier.push((ch, ext));
+        }
+    }
+    if frontier.len() < 5 {
+        return None;
+    }
+    frontier.sort_unstable();
+    Some(NtCondensedWindow {
+        internal_set,
+        boundary_edges: frontier,
+    })
+}
+
+/// Build a deterministic multi-window cover of the tree at window size `target_m`.
+/// `shifted = false` starts at the centroid and tiles outward; `shifted = true`
+/// seeds windows on the boundary internal nodes of the primary cover so taxa near
+/// window boundaries move into the center of a window.
+fn nt_build_window_cover(
+    adj: &BTreeMap<usize, Vec<usize>>,
+    n: usize,
+    target_m: usize,
+    shifted: bool,
+    centroid: usize,
+    parent_ref: &HashMap<usize, usize>,
+    sub_sz_ref: &HashMap<usize, usize>,
+) -> Vec<NtCondensedWindow> {
+    let mut primary_windows: Vec<NtCondensedWindow> = Vec::new();
+    let mut covered: HashSet<usize> = HashSet::with_capacity(n);
+    let mut seeds: VecDeque<usize> = VecDeque::from([centroid]);
+    let mut boundary_seeds: Vec<usize> = Vec::new();
+    let mut seen_bseed: HashSet<usize> = HashSet::new();
+
+    while let Some(seed) = seeds.pop_front() {
+        if covered.contains(&seed) {
+            continue;
+        }
+        let Some(win) = nt_extract_condensed_window(
+            adj, n, seed, target_m, false, parent_ref, sub_sz_ref,
+        ) else {
+            continue;
+        };
+        for &u in &win.internal_set {
+            covered.insert(u);
+        }
+        for &(ext, _) in &win.boundary_edges {
+            if ext >= n && adj.get(&ext).map(|v| v.len()).unwrap_or(0) == 3 {
+                if !covered.contains(&ext) {
+                    seeds.push_back(ext);
+                }
+                if seen_bseed.insert(ext) {
+                    boundary_seeds.push(ext);
+                }
+            }
+        }
+        primary_windows.push(win);
+    }
+
+    if !shifted {
+        return primary_windows;
+    }
+
+    let mut shifted_windows: Vec<NtCondensedWindow> = Vec::new();
+    let mut shifted_cov: HashSet<usize> = HashSet::with_capacity(n);
+    for bseed in boundary_seeds {
+        if shifted_cov.contains(&bseed) {
+            continue;
+        }
+        let Some(win) = nt_extract_condensed_window(
+            adj, n, bseed, target_m, false, parent_ref, sub_sz_ref,
+        ) else {
+            continue;
+        };
+        for &u in &win.internal_set {
+            shifted_cov.insert(u);
+        }
+        shifted_windows.push(win);
+    }
+    shifted_windows
+}
+
+/// Find the unique simple path of nodes from `start` to `goal` in tree `adj`.
+fn nt_find_tree_path(
+    adj: &BTreeMap<usize, Vec<usize>>,
+    start: usize,
+    goal: usize,
+) -> Option<Vec<usize>> {
+    let mut parent: HashMap<usize, usize> = HashMap::new();
+    let mut q: VecDeque<usize> = VecDeque::from([start]);
+    parent.insert(start, usize::MAX);
+    while let Some(u) = q.pop_front() {
+        if u == goal {
+            let mut path = Vec::new();
+            let mut cur = goal;
+            while cur != usize::MAX {
+                path.push(cur);
+                cur = parent[&cur];
+            }
+            return Some(path);
+        }
+        if let Some(nbs) = adj.get(&u) {
+            for &nb in nbs {
+                if !parent.contains_key(&nb) {
+                    parent.insert(nb, u);
+                    q.push_back(nb);
+                }
+            }
+        }
+    }
+    None
+}
+
 struct NtGtrTile {
     cat: usize,
     weights: [f32; NT_TILE],
@@ -959,6 +1218,21 @@ pub fn refine_and_score_nt_gtr_mdl_opts(
     l: usize,
     l_eff: f64,
     empirical_alpha: bool,
+) -> (HashMap<(usize, usize), (f64, f64)>, f64) {
+    refine_and_score_nt_gtr_mdl_full(adj, edge_lens, mat, bitmasks, n, l, l_eff, empirical_alpha, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn refine_and_score_nt_gtr_mdl_full(
+    adj: &mut BTreeMap<usize, Vec<usize>>,
+    edge_lens: &mut HashMap<(usize, usize), f64>,
+    mat: &[i8],
+    bitmasks: &[u8],
+    n: usize,
+    l: usize,
+    l_eff: f64,
+    empirical_alpha: bool,
+    window_spr: bool,
 ) -> (HashMap<(usize, usize), (f64, f64)>, f64) {
     let gtr = estimate_empirical_gtr_eigensystem(mat, n, l);
     let min_bl = (0.20 / l_eff.max(1.0)).clamp(1e-6, 1e-3);
@@ -1863,7 +2137,358 @@ pub fn refine_and_score_nt_gtr_mdl_opts(
         (n_mv, locked)
     };
 
-    // Execute NNI(3) -> LeafMLE -> SPR2-1 -> NNI(3) -> [SPR2-2 -> NNI(2)] -> Final Score
+    // Multi-Scale Condensed-Subtree Windowed GTR+CAT8 SPR:
+    // Uses exact global Felsenstein messages on the M boundary super-leaves of each condensed
+    // window, scoring pruning every boundary super-leaf x and regrafting it onto EVERY other
+    // edge inside the window via O(M) Chapman-Kolmogorov DFS message propagation.
+    let run_window_spr_pass = |adj: &mut BTreeMap<usize, Vec<usize>>,
+                               edge_lens: &mut HashMap<(usize, usize), f64>,
+                               windows: &[NtCondensedWindow],
+                               min_gain_nats: f64|
+     -> (usize, HashSet<usize>) {
+        if windows.is_empty() {
+            return (0, HashSet::new());
+        }
+        let (n_slots, undir_lens, undir_idx, dir_slot, up_leaf, up_int, down_int) =
+            nt_compile_tree_ops(adj, edge_lens, n);
+        let (p_iupac, p_int) = build_cat_pmats(&undir_lens);
+
+        // Precompile DFS candidate tables per `(window, pruned_boundary_edge)`
+        #[derive(Clone)]
+        struct WinDfsStep {
+            /// Index in parent stack (-1 / usize::MAX = root side incoming message)
+            parent_step: usize,
+            sib_slot: usize,
+            e_idx: usize,
+            tgt_v: usize,
+            tgt_c: usize,
+            tgt_c_slot: usize,
+            need_push: bool,
+        }
+        struct WinPruneTask {
+            x: usize,
+            u_x: usize,
+            a: usize,
+            b: usize,
+            x_slot: usize,
+            a_slot: usize,
+            b_slot: usize,
+            e_au: usize,
+            e_bu: usize,
+            /// Two DFS walks (side `a` starting with P(t_au)*m_{b->u}, side `b` starting with P(t_bu)*m_{a->u})
+            side_a: Vec<WinDfsStep>,
+            side_b: Vec<WinDfsStep>,
+            cand_offset: usize,
+        }
+
+        let mut tasks: Vec<WinPruneTask> = Vec::new();
+        let mut total_cands = 0usize;
+
+        for win in windows {
+            for &(x, u_x) in &win.boundary_edges {
+                let nbs = match adj.get(&u_x) {
+                    Some(v) if v.len() == 3 => v,
+                    _ => continue,
+                };
+                let mut others = nbs.iter().copied().filter(|&nb| nb != x);
+                let Some(a) = others.next() else { continue };
+                let Some(b) = others.next() else { continue };
+                let Some(&x_slot) = dir_slot.get(&(x, u_x)) else { continue };
+                let Some(&a_slot) = dir_slot.get(&(a, u_x)) else { continue };
+                let Some(&b_slot) = dir_slot.get(&(b, u_x)) else { continue };
+                let Some(&e_au) = undir_idx.get(&(a.min(u_x), a.max(u_x))) else { continue };
+                let Some(&e_bu) = undir_idx.get(&(b.min(u_x), b.max(u_x))) else { continue };
+
+                let build_side_dfs = |start_node: usize, blocked: usize| -> Vec<WinDfsStep> {
+                    let mut steps: Vec<WinDfsStep> = Vec::new();
+                    if !win.internal_set.contains(&start_node) {
+                        return steps;
+                    }
+                    // Stack items: `(node, prev, parent_step_idx)`
+                    let mut stk: Vec<(usize, usize, usize)> = vec![(start_node, blocked, usize::MAX)];
+                    while let Some((v, prev, p_step)) = stk.pop() {
+                        let Some(vnbs) = adj.get(&v) else { continue };
+                        if vnbs.len() != 3 {
+                            continue;
+                        }
+                        let mut chs: Vec<usize> = vnbs.iter().copied().filter(|&nb| nb != prev).collect();
+                        chs.sort_unstable();
+                        if chs.len() != 2 {
+                            continue;
+                        }
+                        for ci in 0..2 {
+                            let c = chs[ci];
+                            let sib = chs[1 - ci];
+                            let (Some(&sib_slot), Some(&c_slot), Some(&e_vc)) = (
+                                dir_slot.get(&(sib, v)),
+                                dir_slot.get(&(c, v)),
+                                undir_idx.get(&(v.min(c), v.max(c))),
+                            ) else {
+                                continue;
+                            };
+                            let step_idx = steps.len();
+                            let recurse = win.internal_set.contains(&c);
+                            steps.push(WinDfsStep {
+                                parent_step: p_step,
+                                sib_slot,
+                                e_idx: e_vc,
+                                tgt_v: v,
+                                tgt_c: c,
+                                tgt_c_slot: c_slot,
+                                need_push: recurse,
+                            });
+                            if recurse {
+                                stk.push((c, v, step_idx));
+                            }
+                        }
+                    }
+                    steps
+                };
+
+                let side_a = build_side_dfs(a, u_x);
+                let side_b = build_side_dfs(b, u_x);
+                let n_c = side_a.len() + side_b.len();
+                if n_c == 0 {
+                    continue;
+                }
+                tasks.push(WinPruneTask {
+                    x,
+                    u_x,
+                    a,
+                    b,
+                    x_slot,
+                    a_slot,
+                    b_slot,
+                    e_au,
+                    e_bu,
+                    side_a,
+                    side_b,
+                    cand_offset: total_cands,
+                });
+                total_cands += n_c;
+            }
+        }
+
+        if tasks.is_empty() || total_cands == 0 {
+            return (0, HashSet::new());
+        }
+
+        let pi_f32: [f32; 4] = std::array::from_fn(|k| gtr.pi[k] as f32);
+        let eval_chunk = |chunk: &[NtGtrTile]| -> Vec<f64> {
+            // acc stores `delta_ll = ll_regraft - ll_cur` for each candidate edge
+            let mut acc = vec![0.0_f64; total_cands];
+            let mut msg_buf = vec![[[0.0_f32; NT_TILE]; 4]; n_slots];
+            let mut lsc_buf = vec![[0.0_f32; NT_TILE]; n_slots];
+            let mut init_m = [[0.0_f32; NT_TILE]; 4];
+            let mut v_norm = [[0.0_f32; NT_TILE]; 4];
+            let mut v_lsc = [0.0_f32; NT_TILE];
+            let mut step_msgs: Vec<[[f32; NT_TILE]; 4]> = Vec::new();
+            let mut step_lscs: Vec<[f32; NT_TILE]> = Vec::new();
+
+            for tile in chunk {
+                nt_populate_tile_messages(
+                    tile,
+                    &p_iupac[tile.cat],
+                    &p_int[tile.cat],
+                    &up_leaf,
+                    &up_int,
+                    &down_int,
+                    &mut msg_buf,
+                    &mut lsc_buf,
+                );
+                let p_cat = &p_int[tile.cat];
+                let wts = &tile.weights;
+
+                for task in &tasks {
+                    let m_x = &msg_buf[task.x_slot];
+                    let l_x = &lsc_buf[task.x_slot];
+                    let m_a = &msg_buf[task.a_slot];
+                    let l_a = &lsc_buf[task.a_slot];
+                    let m_b = &msg_buf[task.b_slot];
+                    let l_b = &lsc_buf[task.b_slot];
+
+                    // Baseline log-likelihood at `u_x` for this tile
+                    let mut ll_cur = 0.0_f64;
+                    for s in 0..NT_TILE {
+                        let ps = pi_f32[0] * m_a[0][s] * m_b[0][s] * m_x[0][s]
+                            + pi_f32[1] * m_a[1][s] * m_b[1][s] * m_x[1][s]
+                            + pi_f32[2] * m_a[2][s] * m_b[2][s] * m_x[2][s]
+                            + pi_f32[3] * m_a[3][s] * m_b[3][s] * m_x[3][s];
+                        ll_cur += (wts[s] as f64)
+                            * ((l_a[s] + l_b[s] + l_x[s] + ln_f32_noerrno(ps)) as f64);
+                    }
+
+                    let mut run_side = |steps: &[WinDfsStep],
+                                        opp_m: &[[f32; NT_TILE]; 4],
+                                        opp_l: &[f32; NT_TILE],
+                                        bridge_e: usize,
+                                        base_off: usize| {
+                        if steps.is_empty() {
+                            return;
+                        }
+                        // Exact Chapman-Kolmogorov bridge message: P(t_au + t_bu) * v_b = P(t_au) * m_{b->u}
+                        nt_matmul4_soa(&p_cat[bridge_e], opp_m, &mut init_m);
+                        if step_msgs.len() < steps.len() {
+                            step_msgs.resize(steps.len(), [[0.0_f32; NT_TILE]; 4]);
+                            step_lscs.resize(steps.len(), [0.0_f32; NT_TILE]);
+                        }
+                        for (si, st) in steps.iter().enumerate() {
+                            let (in_m, in_l) = if st.parent_step == usize::MAX {
+                                (&init_m, opp_l)
+                            } else {
+                                (&step_msgs[st.parent_step], &step_lscs[st.parent_step])
+                            };
+                            let sib_m = &msg_buf[st.sib_slot];
+                            let sib_l = &lsc_buf[st.sib_slot];
+                            nt_mul_norm4_soa(in_m, sib_m, &mut v_norm, &mut v_lsc);
+                            let mut cur_l = [0.0_f32; NT_TILE];
+                            for s in 0..NT_TILE {
+                                cur_l[s] = in_l[s] + sib_l[s] + v_lsc[s];
+                            }
+
+                            // Score regrafting `x` onto `(st.tgt_v, st.tgt_c)` at `st.tgt_v`
+                            let tc_m = &msg_buf[st.tgt_c_slot];
+                            let tc_l = &lsc_buf[st.tgt_c_slot];
+                            let mut ll_new = 0.0_f64;
+                            for s in 0..NT_TILE {
+                                let ps = pi_f32[0] * v_norm[0][s] * tc_m[0][s] * m_x[0][s]
+                                    + pi_f32[1] * v_norm[1][s] * tc_m[1][s] * m_x[1][s]
+                                    + pi_f32[2] * v_norm[2][s] * tc_m[2][s] * m_x[2][s]
+                                    + pi_f32[3] * v_norm[3][s] * tc_m[3][s] * m_x[3][s];
+                                ll_new += (wts[s] as f64)
+                                    * ((cur_l[s] + tc_l[s] + l_x[s] + ln_f32_noerrno(ps)) as f64);
+                            }
+                            acc[base_off + si] += ll_new - ll_cur;
+
+                            if st.need_push {
+                                nt_matmul4_soa(&p_cat[st.e_idx], &v_norm, &mut step_msgs[si]);
+                                step_lscs[si] = cur_l;
+                            }
+                        }
+                    };
+
+                    run_side(&task.side_a, m_b, l_b, task.e_au, task.cand_offset);
+                    run_side(
+                        &task.side_b,
+                        m_a,
+                        l_a,
+                        task.e_bu,
+                        task.cand_offset + task.side_a.len(),
+                    );
+                }
+            }
+            acc
+        };
+
+        let chunk_size = (tiles.len() / 16).clamp(1, 8);
+        #[cfg(not(target_arch = "wasm32"))]
+        let parts: Vec<Vec<f64>> = tiles.par_chunks(chunk_size).map(eval_chunk).collect();
+        #[cfg(target_arch = "wasm32")]
+        let parts: Vec<Vec<f64>> = tiles.chunks(chunk_size).map(eval_chunk).collect();
+
+        let mut total_delta = vec![0.0_f64; total_cands];
+        for p in parts {
+            for idx in 0..total_cands {
+                total_delta[idx] += p[idx];
+            }
+        }
+
+        // Collect the best positive-gain regraft per `(x, u_x)`
+        let mut moves: Vec<(f64, usize, usize, usize, usize, usize, usize)> = Vec::new();
+        for task in &tasks {
+            let mut best_gain = min_gain_nats;
+            let mut best_tgt: Option<(usize, usize)> = None;
+            for (si, st) in task.side_a.iter().enumerate() {
+                let g = total_delta[task.cand_offset + si];
+                if g > best_gain {
+                    best_gain = g;
+                    best_tgt = Some((st.tgt_v, st.tgt_c));
+                }
+            }
+            let b_off = task.cand_offset + task.side_a.len();
+            for (si, st) in task.side_b.iter().enumerate() {
+                let g = total_delta[b_off + si];
+                if g > best_gain {
+                    best_gain = g;
+                    best_tgt = Some((st.tgt_v, st.tgt_c));
+                }
+            }
+            if let Some((tv, tc)) = best_tgt {
+                moves.push((best_gain, task.x, task.u_x, task.a, task.b, tv, tc));
+            }
+        }
+        if moves.is_empty() {
+            return (0, HashSet::new());
+        }
+        moves.sort_by(|m1, m2| {
+            m2.0.partial_cmp(&m1.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| m1.1.cmp(&m2.1))
+                .then_with(|| m1.2.cmp(&m2.2))
+                .then_with(|| m1.5.cmp(&m2.5))
+                .then_with(|| m1.6.cmp(&m2.6))
+        });
+
+        let mut locked: HashSet<usize> = HashSet::new();
+        let mut n_mv = 0usize;
+        for (_gain, x, u_x, a, b, tv, tc) in moves {
+            // Verify current adjacency still matches and lock the full path `u_x -> tv` + endpoints
+            let still_valid = adj.get(&u_x).map(|v| v.contains(&x) && v.contains(&a) && v.contains(&b)).unwrap_or(false)
+                && adj.get(&tv).map(|v| v.contains(&tc)).unwrap_or(false);
+            if !still_valid {
+                continue;
+            }
+            let Some(path) = nt_find_tree_path(adj, u_x, tv) else {
+                continue;
+            };
+            if locked.contains(&x)
+                || locked.contains(&a)
+                || locked.contains(&b)
+                || locked.contains(&tc)
+                || path.iter().any(|nd| locked.contains(nd))
+            {
+                continue;
+            }
+            // Safety: `tv` must not be reached through `x`
+            if path.len() >= 2 && path[path.len() - 2] == x {
+                continue;
+            }
+            locked.insert(x);
+            locked.insert(a);
+            locked.insert(b);
+            locked.insert(tc);
+            for &nd in &path {
+                locked.insert(nd);
+            }
+
+            // Apply exact SPR regraft: detach `u_x` from `(a, b)`, bridge `(a, b)`, insert `u_x` into `(tv, tc)`
+            let t_au = edge_lens.remove(&(a.min(u_x), a.max(u_x))).unwrap_or(0.02);
+            let t_bu = edge_lens.remove(&(b.min(u_x), b.max(u_x))).unwrap_or(0.02);
+            let t_tc = edge_lens.remove(&(tv.min(tc), tv.max(tc))).unwrap_or(0.02);
+
+            adj.get_mut(&u_x).unwrap().retain(|&y| y == x);
+            adj.get_mut(&a).unwrap().retain(|&y| y != u_x);
+            adj.get_mut(&b).unwrap().retain(|&y| y != u_x);
+            adj.get_mut(&a).unwrap().push(b);
+            adj.get_mut(&b).unwrap().push(a);
+            edge_lens.insert((a.min(b), a.max(b)), (t_au + t_bu).clamp(min_bl, 2.5));
+
+            adj.get_mut(&tv).unwrap().retain(|&y| y != tc);
+            adj.get_mut(&tc).unwrap().retain(|&y| y != tv);
+            adj.get_mut(&tv).unwrap().push(u_x);
+            adj.get_mut(&tc).unwrap().push(u_x);
+            adj.get_mut(&u_x).unwrap().push(tv);
+            adj.get_mut(&u_x).unwrap().push(tc);
+            let half_t = (0.5 * t_tc).clamp(min_bl, 2.5);
+            edge_lens.insert((tv.min(u_x), tv.max(u_x)), half_t);
+            edge_lens.insert((tc.min(u_x), tc.max(u_x)), half_t);
+            n_mv += 1;
+        }
+        (n_mv, locked)
+    };
+
+    // Execute NNI(3) -> LeafMLE -> [Multi-Scale Condensed-Subtree Window SPR for N > 4096]
+    // -> SPR2-1 -> NNI(3) -> [SPR2-2 -> NNI(2)] -> Final Score
     let mut prev_sup: HashMap<(usize, usize), f64> = HashMap::new();
     let mut touched: HashSet<usize> = HashSet::new();
     let mut last_int_stats: HashMap<(usize, usize), (f64, f64)> = HashMap::new();
@@ -1879,6 +2504,62 @@ pub fn refine_and_score_nt_gtr_mdl_opts(
     }
 
     let _ = run_leaf_len_pass(adj, edge_lens);
+
+    if window_spr && n >= 64 {
+        // Opt-in (--window-spr) coarse-to-fine overlapping condensed-subtree windowed GTR+CAT8 SPR:
+        // Level 0: Global coarse centroid window (M=160) fixes macro-clade misplacements;
+        // Level 1: Intermediate (M=80) & local (M=48) alternating primary/shifted overlapping
+        // covers migrate misplaced clades and individual taxa across bucket boundaries.
+        let scale_schedule: [(usize, bool, f64); 6] = [
+            (80, false, 1.5),
+            (80, true, 1.5),
+            (48, false, 1.0),
+            (48, true, 1.0),
+            (48, false, 0.75),
+            (48, true, 0.75),
+        ];
+        for (macro_round, &(win_m, shifted, min_g)) in scale_schedule.iter().enumerate() {
+            let (centroid, p_ref, sz_ref) = nt_find_centroid_and_sizes(adj, n);
+            let mut round_moves = 0usize;
+
+            if macro_round < 4 {
+                if let Some(coarse_w) =
+                    nt_extract_condensed_window(adj, n, centroid, 160, true, &p_ref, &sz_ref)
+                {
+                    let (nm, lk) = run_window_spr_pass(adj, edge_lens, &[coarse_w], 1.5);
+                    round_moves += nm;
+                    if nm > 0 {
+                        prev_sup.clear();
+                        touched = lk;
+                        let (_, st, _) = run_nni_pass(adj, edge_lens, &prev_sup, &touched, true);
+                        prev_sup = st.iter().map(|(&k, &(dll, _))| (k, dll)).collect();
+                    }
+                }
+            }
+
+            let (c2, p2, sz2) = nt_find_centroid_and_sizes(adj, n);
+            let med_windows = nt_build_window_cover(adj, n, win_m, shifted, c2, &p2, &sz2);
+            let (nm_med, lk_med) = run_window_spr_pass(adj, edge_lens, &med_windows, min_g);
+            round_moves += nm_med;
+            if nm_med > 0 {
+                prev_sup.clear();
+                touched = lk_med;
+                for _ in 0..2 {
+                    let (nsw, st, lk) = run_nni_pass(adj, edge_lens, &prev_sup, &touched, true);
+                    prev_sup = st.iter().map(|(&k, &(dll, _))| (k, dll)).collect();
+                    last_int_stats = st;
+                    touched = lk;
+                    if nsw == 0 {
+                        break;
+                    }
+                }
+            }
+            if round_moves < (n / 500).max(5) && macro_round >= 2 {
+                break;
+            }
+        }
+        let _ = run_leaf_len_pass(adj, edge_lens);
+    }
     let mut last_clean = false;
     let (n_spr1, lk_spr1) = run_spr2_pass(adj, edge_lens, &prev_sup, 35.0);
     if n_spr1 > 0 {

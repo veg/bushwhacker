@@ -1171,6 +1171,7 @@ pub struct BushwhackerEngine {
     pub no_mult_pen: bool,
     pub empirical_alpha: bool,
     pub mito_tga_trp: bool,
+    pub window_spr: bool,
 }
 
 impl Default for BushwhackerEngine {
@@ -1185,6 +1186,7 @@ impl Default for BushwhackerEngine {
             no_mult_pen: false,
             empirical_alpha: false,
             mito_tga_trp: false,
+            window_spr: false,
         }
     }
 }
@@ -1220,6 +1222,7 @@ impl BushwhackerEngine {
             no_mult_pen: false,
             empirical_alpha: false,
             mito_tga_trp: false,
+            window_spr: false,
         }
     }
 
@@ -3095,7 +3098,7 @@ impl BushwhackerEngine {
                 &mut node_labels,
                 &mut next_node,
             );
-            let gtr_stats = nt_gtr::refine_and_score_nt_gtr_mdl_opts(
+            let gtr_stats = nt_gtr::refine_and_score_nt_gtr_mdl_full(
                 &mut adj,
                 &mut edge_lens,
                 mat,
@@ -3104,6 +3107,7 @@ impl BushwhackerEngine {
                 l,
                 l_eff,
                 self.empirical_alpha,
+                self.window_spr,
             );
             return (loads, adj, node_labels, Some(gtr_stats));
         }
@@ -3128,7 +3132,7 @@ impl BushwhackerEngine {
                 }
             }
         }
-        let gtr_stats = nt_gtr::refine_and_score_nt_gtr_mdl_opts(
+        let gtr_stats = nt_gtr::refine_and_score_nt_gtr_mdl_full(
             &mut adj_sub,
             &mut edge_lens,
             mat,
@@ -3137,6 +3141,7 @@ impl BushwhackerEngine {
             l,
             l_eff,
             self.empirical_alpha,
+            self.window_spr,
         );
         (loads, adj_sub, labels_sub, Some(gtr_stats))
     }

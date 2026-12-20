@@ -98,6 +98,8 @@ Options:
   --min-shunt-sites <N>        Minimum parallel mutations to evaluate a shunt (default: 2)
   --no-mult-pen                Ablation: omit Rissanen branch multiplicity penalty
   --empirical-alpha            Ablation: estimate Gamma(alpha, alpha) rate shape from Fitch steps
+  --window-spr                 Opt-in: multi-scale condensed-subtree windowed GTR+CAT8 SPR
+                                refinement for large nucleotide trees (default: off)
   --component <ID>             SQUINT: run specific homology component ID (default: all)
   --squint-scale <SCALE>       SQUINT: 'all' (GlobalFine + CladeLocalFine) or 'global-core'
   --region <SPEC>              SQUINT: slice columns (START-END, SEQ:START-END, nt:SEQ:START-END)

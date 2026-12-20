@@ -1895,6 +1895,7 @@ pub fn infer_squint_archive(
         no_mult_pen: base_engine.no_mult_pen,
         empirical_alpha: base_engine.empirical_alpha,
         mito_tga_trp: arch.mito_tga_trp,
+        window_spr: base_engine.window_spr,
     };
     let _ = &mut engine;
 
