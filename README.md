@@ -100,6 +100,9 @@ Options:
   --empirical-alpha            Ablation: estimate Gamma(alpha, alpha) rate shape from Fitch steps
   --window-spr                 Opt-in: multi-scale condensed-subtree windowed GTR+CAT8 SPR
                                 refinement for large nucleotide trees (default: off)
+  --starts <K>                 Multi-start search with K starting trees + 128-bit XOR
+                                clade-hashed tree fusing (default: 1)
+  --seed <S>                   Deterministic PRNG seed for --starts > 1 (default: 0)
   --component <ID>             SQUINT: run specific homology component ID (default: all)
   --squint-scale <SCALE>       SQUINT: 'all' (GlobalFine + CladeLocalFine) or 'global-core'
   --region <SPEC>              SQUINT: slice columns (START-END, SEQ:START-END, nt:SEQ:START-END)
@@ -117,6 +120,8 @@ engine automatically. `--decompress` accepts only `-o/--out-newick` (to extract
 the embedded tree); inference and other output flags are rejected in that mode.
 
 **Opt-in `--window-spr` (v0.2.1):** Inspired by the coarse-to-fine condensed-subtree windowing strategy of **VecME** (Bhatt et al., *Vectorised tree search for evolutionary inference of millions of sequences*, bioRxiv [`10.64898/2026.12.14.773891v1`](https://doi.org/10.64898/2026.12.14.773891v1), 2026), `--window-spr` adds an overlapping multi-scale condensed-subtree SPR pyramid (`M = 160 → 80 → 48`) for large nucleotide trees (`N > 4,096`). Unlike VecME's pairwise Balanced Minimum Evolution (BME) objective, BUSHWHACKER summarizes each condensed clade by its exact `GTR+CAT8` Felsenstein conditional likelihood vector, scores all-edge window regrafts in $O(M)$ via Chapman–Kolmogorov semigroup DFS, and retains bootstrap-free MDL polytomy contraction downstream. Kept opt-in (off by default) for full backward compatibility.
+
+**Opt-in `--starts <K>` / `--seed <S>` (v0.2.2):** Deterministic multi-start tree search with **128-bit XOR clade-hashed tree fusing** across the nucleotide (`GTR+CAT8`), protein (`LG08+CAT8`), and discrete (`--binary` / `--discrete` / `--ordered`) engines. Start `0` is the canonical deterministic tree (bit-identical to `--starts 1`); starts `1..K-1` construct diverse starting trees from `SplitMix64` `Poisson(1)` site-bootstrap-weighted distances (with random SPR perturbation kicks on topology-hash collisions) and refine on the original unperturbed alignment. Clade fusing adapts Goloboff's (1999) tree fusing and the 128-bit XOR clade hashing of Qiyun Zhu's **`bmel`** ([`qiyunzhu/bmel`](https://github.com/qiyunzhu/bmel), 2026) to BUSHWHACKER's likelihood/MDL framework, selecting the final winner across `{start_0, ..., start_{K-1}, fused}` by exact contracted `tree_MDL_nats` so $\text{MDL}(\text{starts}=K) \le \text{MDL}(\text{starts}=1)$ is strictly guaranteed and bit-identical across `-T`.
 
 ### Example: Mammalian *Prestin* (`data/specimens/prestin.fasta`, 116 Mammals, 2,235 bp)
 

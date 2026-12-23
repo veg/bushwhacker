@@ -2620,3 +2620,394 @@ pub fn refine_and_score_nt_gtr_mdl_full(
     }
     (last_int_stats, gtr.emp_rate_scale)
 }
+
+/// Reusable GTR+CAT8 likelihood evaluation context built once from a reference tree
+/// so multiple starting trees and clade-fusing candidates are scored on the exact same
+/// `GTR` eigensystem and `CAT8` site-rate assignment.
+pub struct NtGtrEvalContext {
+    gtr: GtrEigen4,
+    cat_rates: [f32; NT_N_CATS],
+    tiles: Vec<NtGtrTile>,
+    n: usize,
+}
+
+pub fn build_nt_gtr_eval_context(
+    adj: &BTreeMap<usize, Vec<usize>>,
+    mat: &[i8],
+    bitmasks: &[u8],
+    n: usize,
+    l: usize,
+    empirical_alpha: bool,
+) -> NtGtrEvalContext {
+    let gtr = estimate_empirical_gtr_eigensystem(mat, n, l);
+    if n < 4 || l == 0 {
+        return NtGtrEvalContext {
+            gtr,
+            cat_rates: NT_CAT_RATES,
+            tiles: Vec::new(),
+            n,
+        };
+    }
+
+    let root0 = adj
+        .iter()
+        .find(|(&u, nbs)| u >= n && nbs.len() == 3)
+        .map(|(&u, _)| u)
+        .unwrap_or(n);
+    let mut order0 = vec![root0];
+    let mut parent0: HashMap<usize, usize> = HashMap::with_capacity(2 * n);
+    let mut h0 = 0usize;
+    while h0 < order0.len() {
+        let u = order0[h0];
+        h0 += 1;
+        if let Some(nbs) = adj.get(&u) {
+            for &nb in nbs {
+                if nb != root0 && !parent0.contains_key(&nb) {
+                    parent0.insert(nb, u);
+                    order0.push(nb);
+                }
+            }
+        }
+    }
+    let post_int: Vec<(usize, Vec<usize>)> = order0
+        .iter()
+        .rev()
+        .copied()
+        .filter(|&u| u >= n)
+        .map(|u| {
+            let p_opt = parent0.get(&u).copied();
+            let chs: Vec<usize> = adj[&u]
+                .iter()
+                .copied()
+                .filter(|&nb| Some(nb) != p_opt)
+                .collect();
+            (u, chs)
+        })
+        .collect();
+
+    let block_w = 512usize;
+    let n_blocks = (l + block_w - 1) / block_w;
+    let eval_fitch_block = |b_idx: usize| -> Vec<(usize, u32, u32)> {
+        let col_s = b_idx * block_w;
+        let col_e = (col_s + block_w).min(l);
+        let cw = col_e - col_s;
+        let mut nv = vec![0_u32; cw];
+        for i in 0..n {
+            let row = &bitmasks[i * l + col_s..i * l + col_e];
+            for k in 0..cw {
+                if row[k] != 15 && row[k] != 0 {
+                    nv[k] += 1;
+                }
+            }
+        }
+        let active_local: Vec<usize> = (0..cw).filter(|&k| nv[k] >= 2).collect();
+        if active_local.is_empty() {
+            return Vec::new();
+        }
+        let aw = active_local.len();
+        let mut st_cnt = vec![0_u32; aw];
+        let mut fmask: Vec<Vec<u8>> = vec![Vec::new(); 2 * n + 4];
+        for i in 0..n {
+            let row = &bitmasks[i * l + col_s..i * l + col_e];
+            let mut v = Vec::with_capacity(aw);
+            for &k in &active_local {
+                let m = row[k] & 15;
+                v.push(if m == 0 { 15 } else { m });
+            }
+            fmask[i] = v;
+        }
+        for (u, chs) in &post_int {
+            if chs.is_empty() {
+                continue;
+            }
+            let mut cur = std::mem::take(&mut fmask[chs[0]]);
+            for &cn in &chs[1..] {
+                let mc = std::mem::take(&mut fmask[cn]);
+                for idx in 0..aw {
+                    let inter = cur[idx] & mc[idx];
+                    if inter != 0 {
+                        cur[idx] = inter;
+                    } else {
+                        if cur[idx] != 15 && mc[idx] != 15 {
+                            st_cnt[idx] += 1;
+                        }
+                        cur[idx] |= mc[idx];
+                    }
+                }
+            }
+            if *u >= fmask.len() {
+                fmask.resize(*u + 1, Vec::new());
+            }
+            fmask[*u] = cur;
+        }
+        active_local
+            .into_iter()
+            .enumerate()
+            .map(|(idx, k)| (col_s + k, nv[k], st_cnt[idx]))
+            .collect()
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let block_res: Vec<Vec<(usize, u32, u32)>> =
+        (0..n_blocks).into_par_iter().map(eval_fitch_block).collect();
+    #[cfg(target_arch = "wasm32")]
+    let block_res: Vec<Vec<(usize, u32, u32)>> =
+        (0..n_blocks).map(eval_fitch_block).collect();
+
+    let mut active_meta: Vec<(usize, u32, u32)> = Vec::with_capacity(l);
+    for br in block_res {
+        active_meta.extend(br);
+    }
+    if active_meta.is_empty() {
+        return NtGtrEvalContext {
+            gtr,
+            cat_rates: NT_CAT_RATES,
+            tiles: Vec::new(),
+            n,
+        };
+    }
+
+    let mut sum_steps = 0.0_f64;
+    let mut sum_nv = 0.0_f64;
+    for &(_, nv, st) in &active_meta {
+        sum_steps += st as f64;
+        sum_nv += nv as f64;
+    }
+    let steps_per_nv = (sum_steps / sum_nv.max(1.0)).max(1e-6);
+    let (cat_rates, eb_prior, clamp_lo, clamp_hi) = if empirical_alpha {
+        let pairs: Vec<(u32, u32)> = active_meta.iter().map(|&(_, nv, st)| (st, nv)).collect();
+        let alpha_hat = crate::estimate_gamma_alpha_from_fitch(&pairs);
+        let r = crate::gamma_octile_rates(alpha_hat);
+        (
+            r,
+            alpha_hat,
+            (r[0] as f64) * 0.5,
+            (r[NT_N_CATS - 1] as f64) * 1.5,
+        )
+    } else {
+        (NT_CAT_RATES, 1.5, 0.065, 3.10)
+    };
+    let ln_cats: [f64; NT_N_CATS] = std::array::from_fn(|c| (cat_rates[c] as f64).ln());
+
+    let extract_pat_chunk = |meta_chunk: &[(usize, u32, u32)]| -> Vec<(u8, Vec<u8>)> {
+        let cw = meta_chunk.len();
+        let mut pats: Vec<Vec<u8>> = (0..cw).map(|_| vec![15_u8; n]).collect();
+        for i in 0..n {
+            let row = &bitmasks[i * l..(i + 1) * l];
+            for (k, &(col, _, _)) in meta_chunk.iter().enumerate() {
+                let m = row[col] & 15;
+                pats[k][i] = if m == 0 { 15 } else { m };
+            }
+        }
+        meta_chunk
+            .iter()
+            .zip(pats)
+            .map(|(&(_, nv, st), pat)| {
+                let exp_steps = steps_per_nv * (nv as f64);
+                let rel = ((eb_prior + st as f64) / (eb_prior + exp_steps))
+                    .clamp(clamp_lo, clamp_hi);
+                let ln_rel = rel.ln();
+                let mut best_c = 0usize;
+                let mut best_d = (ln_rel - ln_cats[0]).abs();
+                for c in 1..NT_N_CATS {
+                    let d = (ln_rel - ln_cats[c]).abs();
+                    if d < best_d {
+                        best_d = d;
+                        best_c = c;
+                    }
+                }
+                (best_c as u8, pat)
+            })
+            .collect()
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let pat_batches: Vec<Vec<(u8, Vec<u8>)>> = active_meta
+        .par_chunks(256)
+        .map(extract_pat_chunk)
+        .collect();
+    #[cfg(target_arch = "wasm32")]
+    let pat_batches: Vec<Vec<(u8, Vec<u8>)>> =
+        active_meta.chunks(256).map(extract_pat_chunk).collect();
+
+    let mut cat_vecs: Vec<Vec<Vec<u8>>> = (0..NT_N_CATS).map(|_| Vec::new()).collect();
+    for batch in pat_batches {
+        for (c, pat) in batch {
+            cat_vecs[c as usize].push(pat);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let dedup_cats: Vec<(usize, Vec<(Vec<u8>, u32)>)> = cat_vecs
+        .into_par_iter()
+        .enumerate()
+        .map(|(c, mut v)| {
+            if v.is_empty() {
+                return (c, Vec::new());
+            }
+            v.par_sort_unstable();
+            let mut entries: Vec<(Vec<u8>, u32)> = Vec::with_capacity(v.len());
+            for pat in v {
+                if let Some(last) = entries.last_mut() {
+                    if last.0 == pat {
+                        last.1 += 1;
+                        continue;
+                    }
+                }
+                entries.push((pat, 1));
+            }
+            (c, entries)
+        })
+        .collect();
+    #[cfg(target_arch = "wasm32")]
+    let dedup_cats: Vec<(usize, Vec<(Vec<u8>, u32)>)> = cat_vecs
+        .into_iter()
+        .enumerate()
+        .map(|(c, mut v)| {
+            if v.is_empty() {
+                return (c, Vec::new());
+            }
+            v.sort_unstable();
+            let mut entries: Vec<(Vec<u8>, u32)> = Vec::with_capacity(v.len());
+            for pat in v {
+                if let Some(last) = entries.last_mut() {
+                    if last.0 == pat {
+                        last.1 += 1;
+                        continue;
+                    }
+                }
+                entries.push((pat, 1));
+            }
+            (c, entries)
+        })
+        .collect();
+
+    let mut tiles: Vec<NtGtrTile> = Vec::new();
+    for (c, entries) in dedup_cats {
+        if entries.is_empty() {
+            continue;
+        }
+        for chunk in entries.chunks(NT_TILE) {
+            let mut weights = [0.0_f32; NT_TILE];
+            let mut leaf_masks = vec![[15_u8; NT_TILE]; n];
+            for (s, (pat, mult)) in chunk.iter().enumerate() {
+                weights[s] = *mult as f32;
+                for i in 0..n {
+                    leaf_masks[i][s] = pat[i];
+                }
+            }
+            tiles.push(NtGtrTile {
+                cat: c,
+                weights,
+                leaf_masks,
+            });
+        }
+    }
+
+    NtGtrEvalContext {
+        gtr,
+        cat_rates,
+        tiles,
+        n,
+    }
+}
+
+/// Evaluate exact full-tree GTR+CAT8 log-likelihood in a single bottom-up pass.
+pub fn eval_nt_gtr_tree_ll(
+    ctx: &NtGtrEvalContext,
+    adj: &BTreeMap<usize, Vec<usize>>,
+    edge_lens: &HashMap<(usize, usize), f64>,
+) -> f64 {
+    if ctx.tiles.is_empty() || ctx.n < 4 {
+        return 0.0;
+    }
+    let root = match adj
+        .iter()
+        .find(|(&u, nbs)| u >= ctx.n && nbs.len() == 3)
+        .map(|(&u, _)| u)
+    {
+        Some(r) => r,
+        None => return f64::NEG_INFINITY,
+    };
+    let nbs_r = &adj[&root];
+    let (c0, c1, c2) = (nbs_r[0], nbs_r[1], nbs_r[2]);
+    let (n_slots, undir_lens, _, dir_slot, up_leaf, up_int, _down_int) =
+        nt_compile_tree_ops(adj, edge_lens, ctx.n);
+    let s0 = match dir_slot.get(&(c0, root)) {
+        Some(&s) => s,
+        None => return f64::NEG_INFINITY,
+    };
+    let s1 = match dir_slot.get(&(c1, root)) {
+        Some(&s) => s,
+        None => return f64::NEG_INFINITY,
+    };
+    let s2 = match dir_slot.get(&(c2, root)) {
+        Some(&s) => s,
+        None => return f64::NEG_INFINITY,
+    };
+
+    let mut p_iupac: Vec<Vec<[[f32; 16]; 4]>> = Vec::with_capacity(NT_N_CATS);
+    let mut p_int: Vec<Vec<[[f32; 4]; 4]>> = Vec::with_capacity(NT_N_CATS);
+    for &rc in &ctx.cat_rates {
+        let mut pi_c = Vec::with_capacity(undir_lens.len());
+        let mut pn_c = Vec::with_capacity(undir_lens.len());
+        for &t in &undir_lens {
+            let tau = rc * t;
+            pi_c.push(ctx.gtr.trans_mat_iupac16(tau));
+            pn_c.push(ctx.gtr.trans_mat4(tau));
+        }
+        p_iupac.push(pi_c);
+        p_int.push(pn_c);
+    }
+
+    let pi = [
+        ctx.gtr.pi[0] as f32,
+        ctx.gtr.pi[1] as f32,
+        ctx.gtr.pi[2] as f32,
+        ctx.gtr.pi[3] as f32,
+    ];
+    let empty_down: [NtMsgIntOp; 0] = [];
+    let eval_chunk = |chunk: &[NtGtrTile]| -> f64 {
+        let mut ll = 0.0_f64;
+        let mut msg_buf = vec![[[0.0_f32; NT_TILE]; 4]; n_slots];
+        let mut lsc_buf = vec![[0.0_f32; NT_TILE]; n_slots];
+        for tile in chunk {
+            nt_populate_tile_messages(
+                tile,
+                &p_iupac[tile.cat],
+                &p_int[tile.cat],
+                &up_leaf,
+                &up_int,
+                &empty_down,
+                &mut msg_buf,
+                &mut lsc_buf,
+            );
+            let m0 = &msg_buf[s0];
+            let m1 = &msg_buf[s1];
+            let m2 = &msg_buf[s2];
+            let l0 = &lsc_buf[s0];
+            let l1 = &lsc_buf[s1];
+            let l2 = &lsc_buf[s2];
+            let wts = &tile.weights;
+            for s in 0..NT_TILE {
+                let w = wts[s] as f64;
+                if w == 0.0 {
+                    continue;
+                }
+                let ps = (pi[0] as f64) * (m0[0][s] as f64) * (m1[0][s] as f64) * (m2[0][s] as f64)
+                    + (pi[1] as f64) * (m0[1][s] as f64) * (m1[1][s] as f64) * (m2[1][s] as f64)
+                    + (pi[2] as f64) * (m0[2][s] as f64) * (m1[2][s] as f64) * (m2[2][s] as f64)
+                    + (pi[3] as f64) * (m0[3][s] as f64) * (m1[3][s] as f64) * (m2[3][s] as f64);
+                ll += w * ((l0[s] + l1[s] + l2[s]) as f64 + ps.max(1e-300).ln());
+            }
+        }
+        ll
+    };
+
+    let chunk_size = (ctx.tiles.len() / 64).clamp(1, 16);
+    #[cfg(not(target_arch = "wasm32"))]
+    let total: f64 = ctx.tiles.par_chunks(chunk_size).map(eval_chunk).sum();
+    #[cfg(target_arch = "wasm32")]
+    let total: f64 = ctx.tiles.chunks(chunk_size).map(eval_chunk).sum();
+    total
+}

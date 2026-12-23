@@ -1656,6 +1656,276 @@ fn refine_and_score_protein_lg08_mdl(
     last_int_stats
 }
 
+struct Lg08EvalContext {
+    cat_rates: [f32; LG08_N_CATS],
+    tiles: Vec<Lg08Tile>,
+    n: usize,
+}
+
+fn build_lg08_eval_context(
+    adj: &BTreeMap<usize, Vec<usize>>,
+    u8_rows: &[u8],
+    n: usize,
+    l: usize,
+    empirical_alpha: bool,
+) -> Lg08EvalContext {
+    if n < 4 || l == 0 {
+        return Lg08EvalContext {
+            cat_rates: LG08_CAT_RATES,
+            tiles: Vec::new(),
+            n,
+        };
+    }
+    let root0 = adj
+        .iter()
+        .find(|(&u, nbs)| u >= n && nbs.len() == 3)
+        .map(|(&u, _)| u)
+        .unwrap_or(n);
+    let mut order0 = vec![root0];
+    let mut parent0: HashMap<usize, usize> = HashMap::with_capacity(2 * n);
+    let mut h0 = 0usize;
+    while h0 < order0.len() {
+        let u = order0[h0];
+        h0 += 1;
+        if let Some(nbs) = adj.get(&u) {
+            for &nb in nbs {
+                if nb != root0 && !parent0.contains_key(&nb) {
+                    parent0.insert(nb, u);
+                    order0.push(nb);
+                }
+            }
+        }
+    }
+    let mut n_val = vec![0_u32; l];
+    for i in 0..n {
+        let row = &u8_rows[i * l..(i + 1) * l];
+        for s in 0..l {
+            if row[s] < 20 {
+                n_val[s] += 1;
+            }
+        }
+    }
+    let active_cols: Vec<usize> = (0..l).filter(|&s| n_val[s] >= 2).collect();
+    if active_cols.is_empty() {
+        return Lg08EvalContext {
+            cat_rates: LG08_CAT_RATES,
+            tiles: Vec::new(),
+            n,
+        };
+    }
+    let m_act = active_cols.len();
+    let mut steps = vec![0_u32; m_act];
+    for chunk_start in (0..m_act).step_by(512) {
+        let chunk_end = (chunk_start + 512).min(m_act);
+        let cw = chunk_end - chunk_start;
+        let mut fmask: HashMap<usize, Vec<u32>> = HashMap::with_capacity(2 * n);
+        for i in 0..n {
+            let row = &u8_rows[i * l..(i + 1) * l];
+            let mut v = Vec::with_capacity(cw);
+            for k in 0..cw {
+                let st = row[active_cols[chunk_start + k]];
+                v.push(if st < 20 { 1_u32 << st } else { ALL_AA_MASK });
+            }
+            fmask.insert(i, v);
+        }
+        for &u in order0.iter().rev() {
+            if u < n {
+                continue;
+            }
+            let p_opt = parent0.get(&u).copied();
+            let chs: Vec<usize> = adj[&u]
+                .iter()
+                .copied()
+                .filter(|&nb| Some(nb) != p_opt)
+                .collect();
+            if chs.is_empty() {
+                continue;
+            }
+            let mut cur = fmask.remove(&chs[0]).unwrap();
+            for &cn in &chs[1..] {
+                let mc = fmask.remove(&cn).unwrap();
+                for k in 0..cw {
+                    let inter = cur[k] & mc[k];
+                    if inter != 0 {
+                        cur[k] = inter;
+                    } else {
+                        if cur[k] != ALL_AA_MASK && mc[k] != ALL_AA_MASK {
+                            steps[chunk_start + k] += 1;
+                        }
+                        cur[k] |= mc[k];
+                    }
+                }
+            }
+            fmask.insert(u, cur);
+        }
+    }
+
+    let mut sum_steps = 0.0_f64;
+    let mut sum_nv = 0.0_f64;
+    for (idx, &col) in active_cols.iter().enumerate() {
+        sum_steps += steps[idx] as f64;
+        sum_nv += n_val[col] as f64;
+    }
+    let steps_per_nv = (sum_steps / sum_nv.max(1.0)).max(1e-6);
+    let (cat_rates, eb_prior, clamp_lo, clamp_hi) = if empirical_alpha {
+        let pairs: Vec<(u32, u32)> = active_cols
+            .iter()
+            .enumerate()
+            .map(|(idx, &col)| (steps[idx], n_val[col]))
+            .collect();
+        let alpha_hat = crate::estimate_gamma_alpha_from_fitch(&pairs);
+        let r = crate::gamma_octile_rates(alpha_hat);
+        (
+            r,
+            alpha_hat,
+            (r[0] as f64) * 0.5,
+            (r[LG08_N_CATS - 1] as f64) * 1.5,
+        )
+    } else {
+        (LG08_CAT_RATES, 1.5, 0.065, 3.10)
+    };
+    let ln_cats: [f64; LG08_N_CATS] = std::array::from_fn(|c| (cat_rates[c] as f64).ln());
+    let mut cat_patterns: Vec<BTreeMap<Vec<u8>, u32>> =
+        (0..LG08_N_CATS).map(|_| BTreeMap::new()).collect();
+    for (idx, &col) in active_cols.iter().enumerate() {
+        let exp_steps = steps_per_nv * (n_val[col] as f64);
+        let rel = ((eb_prior + steps[idx] as f64) / (eb_prior + exp_steps))
+            .clamp(clamp_lo, clamp_hi);
+        let ln_rel = rel.ln();
+        let mut best_c = 0usize;
+        let mut best_d = (ln_rel - ln_cats[0]).abs();
+        for c in 1..LG08_N_CATS {
+            let d = (ln_rel - ln_cats[c]).abs();
+            if d < best_d {
+                best_d = d;
+                best_c = c;
+            }
+        }
+        let mut pat = Vec::with_capacity(n);
+        for i in 0..n {
+            pat.push(u8_rows[i * l + col]);
+        }
+        *cat_patterns[best_c].entry(pat).or_insert(0) += 1;
+    }
+
+    let mut tiles: Vec<Lg08Tile> = Vec::new();
+    for (c, pat_map) in cat_patterns.into_iter().enumerate() {
+        if pat_map.is_empty() {
+            continue;
+        }
+        let entries: Vec<(Vec<u8>, u32)> = pat_map.into_iter().collect();
+        for chunk in entries.chunks(LG08_TILE) {
+            let mut weights = [0.0_f32; LG08_TILE];
+            let mut leaf_states = vec![[20_u8; LG08_TILE]; n];
+            for (s, (pat, mult)) in chunk.iter().enumerate() {
+                weights[s] = *mult as f32;
+                for i in 0..n {
+                    leaf_states[i][s] = pat[i];
+                }
+            }
+            tiles.push(Lg08Tile {
+                cat: c,
+                weights,
+                leaf_states,
+            });
+        }
+    }
+
+    Lg08EvalContext {
+        cat_rates,
+        tiles,
+        n,
+    }
+}
+
+fn eval_protein_lg08_tree_ll(
+    ctx: &Lg08EvalContext,
+    adj: &BTreeMap<usize, Vec<usize>>,
+    edge_lens: &HashMap<(usize, usize), f64>,
+) -> f64 {
+    if ctx.tiles.is_empty() || ctx.n < 4 {
+        return 0.0;
+    }
+    let root = match adj
+        .iter()
+        .find(|(&u, nbs)| u >= ctx.n && nbs.len() == 3)
+        .map(|(&u, _)| u)
+    {
+        Some(r) => r,
+        None => return f64::NEG_INFINITY,
+    };
+    let nbs_r = &adj[&root];
+    let (c0, c1, c2) = (nbs_r[0], nbs_r[1], nbs_r[2]);
+    let (n_slots, undir_lens, _, dir_slot, up_leaf, up_int, _down_int) =
+        lg08_compile_tree_ops(adj, edge_lens, ctx.n);
+    let s0 = match dir_slot.get(&(c0, root)) {
+        Some(&s) => s,
+        None => return f64::NEG_INFINITY,
+    };
+    let s1 = match dir_slot.get(&(c1, root)) {
+        Some(&s) => s,
+        None => return f64::NEG_INFINITY,
+    };
+    let s2 = match dir_slot.get(&(c2, root)) {
+        Some(&s) => s,
+        None => return f64::NEG_INFINITY,
+    };
+
+    let p_mats: Vec<Vec<[[f32; 21]; 20]>> = (0..LG08_N_CATS)
+        .map(|c| {
+            let cr = ctx.cat_rates[c];
+            undir_lens
+                .iter()
+                .map(|&t| lg08_trans_mat_aug(cr * t))
+                .collect()
+        })
+        .collect();
+
+    let empty_down: [Lg08MsgIntOp; 0] = [];
+    let eval_chunk = |chunk: &[Lg08Tile]| -> f64 {
+        let mut ll = 0.0_f64;
+        let mut msg_buf = vec![[[0.0_f32; LG08_TILE]; 20]; n_slots];
+        let mut lsc_buf = vec![[0.0_f32; LG08_TILE]; n_slots];
+        for tile in chunk {
+            lg08_populate_tile_messages(
+                tile,
+                &p_mats[tile.cat],
+                &up_leaf,
+                &up_int,
+                &empty_down,
+                &mut msg_buf,
+                &mut lsc_buf,
+            );
+            let m0 = &msg_buf[s0];
+            let m1 = &msg_buf[s1];
+            let m2 = &msg_buf[s2];
+            let l0 = &lsc_buf[s0];
+            let l1 = &lsc_buf[s1];
+            let l2 = &lsc_buf[s2];
+            let wts = &tile.weights;
+            for s in 0..LG08_TILE {
+                let w = wts[s] as f64;
+                if w == 0.0 {
+                    continue;
+                }
+                let mut ps = 0.0_f64;
+                for a in 0..20 {
+                    ps += LG08_PI[a] * (m0[a][s] as f64) * (m1[a][s] as f64) * (m2[a][s] as f64);
+                }
+                ll += w * ((l0[s] + l1[s] + l2[s]) as f64 + ps.max(1e-300).ln());
+            }
+        }
+        ll
+    };
+
+    let chunk_size = (ctx.tiles.len() / 64).clamp(1, 8);
+    #[cfg(not(target_arch = "wasm32"))]
+    let total: f64 = ctx.tiles.par_chunks(chunk_size).map(eval_chunk).sum();
+    #[cfg(target_arch = "wasm32")]
+    let total: f64 = ctx.tiles.chunks(chunk_size).map(eval_chunk).sum();
+    total
+}
+
 /// Build the parameter-free Kraft-exact 20x20 amino-acid substitution surprise table
 /// `subst_costs[a][b] = -ln P_{LG+pi}(b | a, t_0 = 0.25)` satisfying `\sum_{b != a} exp(-cost(a -> b)) == 1`
 /// identically for every ancestral amino acid `a` with zero fitted alignment parameters.
@@ -5606,14 +5876,19 @@ fn build_protein_loads_and_backbone(
     names: &[String],
     mat: &[i8],
     bitmasks: &[u32],
+    majority_state: &[i8],
     dist_weights: &[f64],
-    _tree_weights: &[f64],
+    tree_weights: &[f64],
     n: usize,
     l: usize,
     l_eff: f64,
-    _subst_costs: &[[f64; 20]; 20],
+    subst_costs: &[[f64; 20]; 20],
     build_backbone: bool,
     empirical_alpha: bool,
+    no_mult_pen: bool,
+    detect_shunts: bool,
+    starts: usize,
+    seed: u64,
 ) -> (
     Vec<f64>,
     BTreeMap<usize, Vec<usize>>,
@@ -5730,7 +6005,225 @@ fn build_protein_loads_and_backbone(
         } else {
             None
         };
-        return (loads, adj, node_labels, lg08_stats);
+        if starts <= 1 || n < 4 {
+            return (loads, adj, node_labels, lg08_stats);
+        }
+
+        // Multi-start LG08+CAT8 search + 128-bit XOR clade-hashed tree fusing
+        let eval_ctx = build_lg08_eval_context(&adj, &u8_rows, n, l, empirical_alpha);
+        let lh = crate::multistart::leaf_hashes(n);
+        let ll0 = eval_protein_lg08_tree_ll(&eval_ctx, &adj, &edge_lens);
+        let mut seen_init_hashes: HashSet<u128> = HashSet::new();
+        if let Some(idx0) = crate::multistart::CladeIndex::from_tree(&adj, n, &lh) {
+            seen_init_hashes.insert(idx0.tree_topo_hash);
+        }
+        let mut candidates = Vec::with_capacity(starts);
+        candidates.push((ll0, adj, edge_lens, lg08_stats.unwrap()));
+
+        let n_kicks = (n / 20).clamp(1, 24);
+        for s in 1..starts {
+            let boot_u32 = crate::multistart::bootstrap_site_weights(l, seed, s);
+            let boot_w: Vec<f32> = boot_u32.iter().map(|&w| w as f32).collect();
+            #[cfg(not(target_arch = "wasm32"))]
+            let b_rows: Vec<Vec<f64>> = (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    let mut uw_r = vec![0.0_f64; n];
+                    let ri = &u8_rows[i * l..(i + 1) * l];
+                    for j in (i + 1)..n {
+                        let rj = &u8_rows[j * l..(j + 1) * l];
+                        uw_r[j] = protein_lg_leaf_dist(ri, rj, Some(&boot_w), l_eff, inv_alpha);
+                    }
+                    uw_r
+                })
+                .collect();
+            #[cfg(target_arch = "wasm32")]
+            let b_rows: Vec<Vec<f64>> = (0..n)
+                .map(|i| {
+                    let mut uw_r = vec![0.0_f64; n];
+                    let ri = &u8_rows[i * l..(i + 1) * l];
+                    for j in (i + 1)..n {
+                        let rj = &u8_rows[j * l..(j + 1) * l];
+                        uw_r[j] = protein_lg_leaf_dist(ri, rj, Some(&boot_w), l_eff, inv_alpha);
+                    }
+                    uw_r
+                })
+                .collect();
+            let mut boot_dist = vec![0.0_f64; n * n];
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    let du = b_rows[i][j];
+                    boot_dist[i * n + j] = du;
+                    boot_dist[j * n + i] = du;
+                }
+            }
+            let mut adj_s: BTreeMap<usize, Vec<usize>> =
+                (0..n).map(|i| (i, Vec::new())).collect();
+            let mut labels_s: BTreeMap<usize, String> =
+                (0..n).map(|i| (i, names[i].clone())).collect();
+            let mut next_s = n;
+            let mut lens_s: HashMap<(usize, usize), f64> = HashMap::with_capacity(2 * n);
+            agglomerate_protein_bionj_from_dist(
+                &all_ids,
+                boot_dist,
+                None,
+                Some((&mut lens_s, l_eff)),
+                &mut adj_s,
+                &mut labels_s,
+                &mut next_s,
+            );
+            if let Some(idxs) = crate::multistart::CladeIndex::from_tree(&adj_s, n, &lh) {
+                if !seen_init_hashes.insert(idxs.tree_topo_hash) {
+                    let mut rng = crate::multistart::SplitMix64::new(
+                        seed ^ ((s as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                    );
+                    crate::multistart::apply_random_spr_kicks(
+                        &mut adj_s,
+                        &mut lens_s,
+                        n,
+                        n_kicks,
+                        &mut rng,
+                    );
+                }
+            }
+            let stats_s = refine_and_score_protein_lg08_mdl(
+                &mut adj_s,
+                &mut lens_s,
+                &u8_rows,
+                n,
+                l,
+                l_eff,
+                empirical_alpha,
+            );
+            let ll_s = eval_protein_lg08_tree_ll(&eval_ctx, &adj_s, &lens_s);
+            candidates.push((ll_s, adj_s, lens_s, stats_s));
+        }
+
+        let mut order: Vec<usize> = (0..candidates.len()).collect();
+        order.sort_by(|&a, &b| {
+            candidates[b]
+                .0
+                .partial_cmp(&candidates[a].0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cmp(&b))
+        });
+        let best_idx = order[0];
+        let orig_best_ll = candidates[best_idx].0;
+        let mut fused_adj = candidates[best_idx].1.clone();
+        let mut fused_lens = candidates[best_idx].2.clone();
+        let mut fused_ll = orig_best_ll;
+        let mut any_fused = false;
+
+        for &dk in &order[1..] {
+            let donor_idx = match crate::multistart::CladeIndex::from_tree(&candidates[dk].1, n, &lh) {
+                Some(x) => x,
+                None => continue,
+            };
+            let mut target_idx = match crate::multistart::CladeIndex::from_tree(&fused_adj, n, &lh) {
+                Some(x) => x,
+                None => break,
+            };
+            if target_idx.tree_topo_hash == donor_idx.tree_topo_hash {
+                continue;
+            }
+            let diffs = crate::multistart::find_differing_shared_clades(&target_idx, &donor_idx, n);
+            for (tn, dn, _sz) in diffs.into_iter().take(128) {
+                if target_idx.clade_hash.get(&tn) != donor_idx.clade_hash.get(&dn) {
+                    continue;
+                }
+                if let Some((cand_adj, cand_lens)) = crate::multistart::splice_donor_clade(
+                    &fused_adj,
+                    &fused_lens,
+                    &target_idx,
+                    tn,
+                    &candidates[dk].2,
+                    &donor_idx,
+                    dn,
+                    n,
+                ) {
+                    let cand_ll = eval_protein_lg08_tree_ll(&eval_ctx, &cand_adj, &cand_lens);
+                    if cand_ll > fused_ll + 1e-4 {
+                        fused_adj = cand_adj;
+                        fused_lens = cand_lens;
+                        fused_ll = cand_ll;
+                        any_fused = true;
+                        if let Some(new_tidx) =
+                            crate::multistart::CladeIndex::from_tree(&fused_adj, n, &lh)
+                        {
+                            target_idx = new_tidx;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if any_fused {
+            let polished_stats = refine_and_score_protein_lg08_mdl(
+                &mut fused_adj,
+                &mut fused_lens,
+                &u8_rows,
+                n,
+                l,
+                l_eff,
+                empirical_alpha,
+            );
+            let polished_ll = eval_protein_lg08_tree_ll(&eval_ctx, &fused_adj, &fused_lens);
+            if polished_ll >= orig_best_ll - 1e-6 {
+                candidates.push((polished_ll, fused_adj, fused_lens, polished_stats));
+            }
+        }
+
+        // Select final winner by exact contracted tree_MDL_nats (strictly guaranteeing
+        // tree_MDL_nats(--starts K) <= tree_MDL_nats(--starts 1)).
+        let ln20 = (AA_ALPHABET_SIZE as f64).ln();
+        let eval_contracted_mdl = |cand_adj: &BTreeMap<usize, Vec<usize>>,
+                                   cand_stats: &HashMap<(usize, usize), (f64, f64)>|
+         -> f64 {
+            let mut tmp_labels = node_labels.clone();
+            let (adj_c, branches_c, _, _) = contract_protein_edges_mdl(
+                cand_adj.clone(),
+                bitmasks,
+                majority_state,
+                &loads,
+                n,
+                l,
+                l_eff,
+                subst_costs,
+                tree_weights,
+                &mut tmp_labels,
+                true,
+                Some(cand_stats),
+                detect_shunts && n >= 4,
+                no_mult_pen,
+            );
+            let mut mdl = l_eff * ln20;
+            for b in &branches_c {
+                mdl += branch_mutation_code_nats(b.mutation_count, l_eff, 0.0, AA_ALPHABET_SIZE);
+                if b.is_internal {
+                    let deg_u = adj_c[&b.u].len().saturating_sub(1);
+                    let deg_v = adj_c[&b.v].len().saturating_sub(1);
+                    mdl += split_topology_cost_nats(deg_u, deg_v);
+                }
+            }
+            mdl
+        };
+
+        let mut win_idx = 0usize;
+        let mut win_mdl = f64::INFINITY;
+        let mut win_ll = f64::NEG_INFINITY;
+        for (idx, (ll, cand_adj, _, cand_stats)) in candidates.iter().enumerate() {
+            let mdl = eval_contracted_mdl(cand_adj, cand_stats);
+            if mdl < win_mdl - 1e-6 || ((mdl - win_mdl).abs() <= 1e-6 && *ll > win_ll) {
+                win_mdl = mdl;
+                win_ll = *ll;
+                win_idx = idx;
+            }
+        }
+
+        let (_, best_adj, _, best_stats) = candidates.swap_remove(win_idx);
+        return (loads, best_adj, node_labels, Some(best_stats));
     }
 
     // Sub-quadratic Voronoi landmark divide-and-conquer for ultra-large N > 4,096
@@ -5995,6 +6488,7 @@ pub fn infer_protein_mdl(
                 names,
                 &mat,
                 &bitmasks,
+                &majority_state,
                 &dist_weights,
                 &tree_weights,
                 n,
@@ -6003,6 +6497,10 @@ pub fn infer_protein_mdl(
                 &subst_costs,
                 false,
                 engine.empirical_alpha,
+                engine.no_mult_pen,
+                engine.detect_shunts,
+                1,
+                engine.seed,
             );
             let (parsed_adj, parsed_labels) =
                 BushwhackerEngine::parse_newick_to_unrooted_adj(nwk, names)?;
@@ -6012,6 +6510,7 @@ pub fn infer_protein_mdl(
                 names,
                 &mat,
                 &bitmasks,
+                &majority_state,
                 &dist_weights,
                 &tree_weights,
                 n,
@@ -6020,6 +6519,10 @@ pub fn infer_protein_mdl(
                 &subst_costs,
                 true,
                 engine.empirical_alpha,
+                engine.no_mult_pen,
+                engine.detect_shunts,
+                engine.starts,
+                engine.seed,
             );
             (loads, built_adj, built_labels, true, stats)
         };

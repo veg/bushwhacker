@@ -18,6 +18,7 @@ use std::time::Instant;
 use wasm_bindgen::prelude::*;
 
 pub mod discrete;
+pub mod multistart;
 pub mod nt_gtr;
 pub mod protein;
 pub mod squint;
@@ -1172,6 +1173,8 @@ pub struct BushwhackerEngine {
     pub empirical_alpha: bool,
     pub mito_tga_trp: bool,
     pub window_spr: bool,
+    pub starts: usize,
+    pub seed: u64,
 }
 
 impl Default for BushwhackerEngine {
@@ -1187,6 +1190,8 @@ impl Default for BushwhackerEngine {
             empirical_alpha: false,
             mito_tga_trp: false,
             window_spr: false,
+            starts: 1,
+            seed: 0,
         }
     }
 }
@@ -1223,6 +1228,8 @@ impl BushwhackerEngine {
             empirical_alpha: false,
             mito_tga_trp: false,
             window_spr: false,
+            starts: 1,
+            seed: 0,
         }
     }
 
@@ -1267,8 +1274,19 @@ impl BushwhackerEngine {
         let tree_weights = vec![1.0; l];
 
         // Step 1 & 2: Exact Jin-Nei BioNJ + 64-site SoA GTR+CAT8 Eigen-Felsenstein-Rissanen MDL backbone
-        let (terminal_loads, mut adj, node_labels, gtr_edge_stats) =
-            self.build_nt_gtr_loads_and_backbone(names, &mat, &bitmasks, n, l, l_eff);
+        let (terminal_loads, mut adj, node_labels, gtr_edge_stats) = self
+            .build_nt_gtr_loads_and_backbone(
+                names,
+                &mat,
+                &bitmasks,
+                &majority_state,
+                n,
+                l,
+                l_eff,
+                ti_cost,
+                tv_cost,
+                &tree_weights,
+            );
 
         let pre_step3_adj = adj.clone();
         let need_fitch_muts = self.detect_shunts && n >= 4;
@@ -2966,14 +2984,19 @@ impl BushwhackerEngine {
         (graduated, merges)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_nt_gtr_loads_and_backbone(
         &self,
         names: &[String],
         mat: &[i8],
         bitmasks: &[u8],
+        majority_state: &[i8],
         n: usize,
         l: usize,
         l_eff: f64,
+        ti_cost: f64,
+        tv_cost: f64,
+        tree_weights: &[f64],
     ) -> (
         Vec<f64>,
         BTreeMap<usize, Vec<usize>>,
@@ -3109,7 +3132,245 @@ impl BushwhackerEngine {
                 self.empirical_alpha,
                 self.window_spr,
             );
-            return (loads, adj, node_labels, Some(gtr_stats));
+            if self.starts <= 1 {
+                return (loads, adj, node_labels, Some(gtr_stats));
+            }
+
+            // Multi-start GTR+CAT8 search + 128-bit XOR clade-hashed tree fusing
+            let eval_ctx = nt_gtr::build_nt_gtr_eval_context(
+                &adj,
+                mat,
+                bitmasks,
+                n,
+                l,
+                self.empirical_alpha,
+            );
+            let lh = multistart::leaf_hashes(n);
+            let ll0 = nt_gtr::eval_nt_gtr_tree_ll(&eval_ctx, &adj, &edge_lens);
+            let mut seen_init_hashes: HashSet<u128> = HashSet::new();
+            if let Some(idx0) = multistart::CladeIndex::from_tree(&adj, n, &lh) {
+                seen_init_hashes.insert(idx0.tree_topo_hash);
+            }
+            let mut candidates: Vec<(
+                f64,
+                BTreeMap<usize, Vec<usize>>,
+                HashMap<(usize, usize), f64>,
+                (HashMap<(usize, usize), (f64, f64)>, f64),
+            )> = Vec::with_capacity(self.starts);
+            candidates.push((ll0, adj, edge_lens, gtr_stats));
+
+            let n_kicks = (n / 20).clamp(1, 24);
+            for s in 1..self.starts {
+                let boot_u32 = multistart::bootstrap_site_weights(l, self.seed, s);
+                let boot_w: Vec<f64> = boot_u32.iter().map(|&w| w as f64).collect();
+                let boot_wws = Self::compute_word_weight_sums(&boot_w);
+                #[cfg(not(target_arch = "wasm32"))]
+                let boot_rows: Vec<Vec<f64>> = (0..n)
+                    .into_par_iter()
+                    .map(|i| {
+                        let mut row = vec![0.0_f64; n];
+                        let pi = &packed_vec[i];
+                        for j in 0..n {
+                            if i != j {
+                                row[j] = Self::compute_pair_jc_dist_packed(
+                                    pi,
+                                    &packed_vec[j],
+                                    &boot_w,
+                                    &boot_wws,
+                                    l_eff,
+                                    inv_alpha,
+                                );
+                            }
+                        }
+                        row
+                    })
+                    .collect();
+                #[cfg(target_arch = "wasm32")]
+                let boot_rows: Vec<Vec<f64>> = (0..n)
+                    .map(|i| {
+                        let mut row = vec![0.0_f64; n];
+                        let pi = &packed_vec[i];
+                        for j in 0..n {
+                            if i != j {
+                                row[j] = Self::compute_pair_jc_dist_packed(
+                                    pi,
+                                    &packed_vec[j],
+                                    &boot_w,
+                                    &boot_wws,
+                                    l_eff,
+                                    inv_alpha,
+                                );
+                            }
+                        }
+                        row
+                    })
+                    .collect();
+                let mut boot_dist: Vec<f64> = Vec::with_capacity(n * n);
+                for row in boot_rows {
+                    boot_dist.extend_from_slice(&row);
+                }
+                let mut adj_s: BTreeMap<usize, Vec<usize>> =
+                    (0..n).map(|i| (i, Vec::new())).collect();
+                let mut labels_s: BTreeMap<usize, String> =
+                    (0..n).map(|i| (i, names[i].clone())).collect();
+                let mut next_s = n;
+                let mut lens_s: HashMap<(usize, usize), f64> = HashMap::with_capacity(2 * n);
+                nt_gtr::agglomerate_nt_bionj_from_dist(
+                    &all_ids,
+                    boot_dist,
+                    Some((&mut lens_s, l_eff)),
+                    &mut adj_s,
+                    &mut labels_s,
+                    &mut next_s,
+                );
+                if let Some(idxs) = multistart::CladeIndex::from_tree(&adj_s, n, &lh) {
+                    if !seen_init_hashes.insert(idxs.tree_topo_hash) {
+                        let mut rng = multistart::SplitMix64::new(
+                            self.seed ^ ((s as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                        );
+                        multistart::apply_random_spr_kicks(
+                            &mut adj_s,
+                            &mut lens_s,
+                            n,
+                            n_kicks,
+                            &mut rng,
+                        );
+                    }
+                }
+                let stats_s = nt_gtr::refine_and_score_nt_gtr_mdl_full(
+                    &mut adj_s,
+                    &mut lens_s,
+                    mat,
+                    bitmasks,
+                    n,
+                    l,
+                    l_eff,
+                    self.empirical_alpha,
+                    self.window_spr,
+                );
+                let ll_s = nt_gtr::eval_nt_gtr_tree_ll(&eval_ctx, &adj_s, &lens_s);
+                candidates.push((ll_s, adj_s, lens_s, stats_s));
+            }
+
+            let mut order: Vec<usize> = (0..candidates.len()).collect();
+            order.sort_by(|&a, &b| {
+                candidates[b]
+                    .0
+                    .partial_cmp(&candidates[a].0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.cmp(&b))
+            });
+            let best_idx = order[0];
+            let orig_best_ll = candidates[best_idx].0;
+            let mut fused_adj = candidates[best_idx].1.clone();
+            let mut fused_lens = candidates[best_idx].2.clone();
+            let mut fused_ll = orig_best_ll;
+            let mut any_fused = false;
+
+            for &dk in &order[1..] {
+                let donor_idx = match multistart::CladeIndex::from_tree(&candidates[dk].1, n, &lh) {
+                    Some(x) => x,
+                    None => continue,
+                };
+                let mut target_idx = match multistart::CladeIndex::from_tree(&fused_adj, n, &lh) {
+                    Some(x) => x,
+                    None => break,
+                };
+                if target_idx.tree_topo_hash == donor_idx.tree_topo_hash {
+                    continue;
+                }
+                let diffs = multistart::find_differing_shared_clades(&target_idx, &donor_idx, n);
+                let mut tried = 0usize;
+                for (tn, dn, _sz) in diffs {
+                    if tried >= 128 {
+                        break;
+                    }
+                    tried += 1;
+                    // Re-verify target_node still exists with matching clade hash after earlier splices
+                    if target_idx.clade_hash.get(&tn) != donor_idx.clade_hash.get(&dn) {
+                        continue;
+                    }
+                    if let Some((cand_adj, cand_lens)) = multistart::splice_donor_clade(
+                        &fused_adj,
+                        &fused_lens,
+                        &target_idx,
+                        tn,
+                        &candidates[dk].2,
+                        &donor_idx,
+                        dn,
+                        n,
+                    ) {
+                        let cand_ll =
+                            nt_gtr::eval_nt_gtr_tree_ll(&eval_ctx, &cand_adj, &cand_lens);
+                        if cand_ll > fused_ll + 1e-4 {
+                            fused_adj = cand_adj;
+                            fused_lens = cand_lens;
+                            fused_ll = cand_ll;
+                            any_fused = true;
+                            if let Some(new_tidx) =
+                                multistart::CladeIndex::from_tree(&fused_adj, n, &lh)
+                            {
+                                target_idx = new_tidx;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if any_fused {
+                let polished_stats = nt_gtr::refine_and_score_nt_gtr_mdl_full(
+                    &mut fused_adj,
+                    &mut fused_lens,
+                    mat,
+                    bitmasks,
+                    n,
+                    l,
+                    l_eff,
+                    self.empirical_alpha,
+                    self.window_spr,
+                );
+                let polished_ll = nt_gtr::eval_nt_gtr_tree_ll(&eval_ctx, &fused_adj, &fused_lens);
+                if polished_ll >= orig_best_ll - 1e-6 {
+                    candidates.push((polished_ll, fused_adj, fused_lens, polished_stats));
+                }
+            }
+
+            // Select final winner by exact contracted tree_MDL_nats (strictly guaranteeing
+            // tree_MDL_nats(--starts K) <= tree_MDL_nats(--starts 1)).
+            let need_fitch_muts = self.detect_shunts && n >= 4;
+            let mut win_idx = 0usize;
+            let mut win_mdl = f64::INFINITY;
+            let mut win_ll = f64::NEG_INFINITY;
+            for (idx, (ll, cand_adj, _, cand_stats)) in candidates.iter().enumerate() {
+                let mut tmp_labels = node_labels.clone();
+                let (adj_c, branches_c, _, _) = self.contract_unsupported_edges_mdl(
+                    cand_adj.clone(),
+                    bitmasks,
+                    majority_state,
+                    &loads,
+                    n,
+                    l,
+                    l_eff,
+                    ti_cost,
+                    tv_cost,
+                    tree_weights,
+                    &mut tmp_labels,
+                    true,
+                    Some(cand_stats),
+                    need_fitch_muts,
+                );
+                let mdl = self.compute_tree_total_mdl_nats(&adj_c, &branches_c, l_eff);
+                if mdl < win_mdl - 1e-6 || ((mdl - win_mdl).abs() <= 1e-6 && *ll > win_ll) {
+                    win_mdl = mdl;
+                    win_ll = *ll;
+                    win_idx = idx;
+                }
+            }
+
+            let (_, best_adj, _, best_stats) = candidates.swap_remove(win_idx);
+            return (loads, best_adj, node_labels, Some(best_stats));
         }
 
         // Subquadratic Voronoi-portal initial skeleton + 64-site SoA GTR+CAT8 refinement for N > 4096
@@ -3143,7 +3404,170 @@ impl BushwhackerEngine {
             self.empirical_alpha,
             self.window_spr,
         );
-        (loads, adj_sub, labels_sub, Some(gtr_stats))
+        if self.starts <= 1 {
+            return (loads, adj_sub, labels_sub, Some(gtr_stats));
+        }
+
+        // Multi-start + 128-bit XOR clade fusing for ultra-large N > 4096
+        let eval_ctx = nt_gtr::build_nt_gtr_eval_context(
+            &adj_sub,
+            mat,
+            bitmasks,
+            n,
+            l,
+            self.empirical_alpha,
+        );
+        let lh = multistart::leaf_hashes(n);
+        let ll0 = nt_gtr::eval_nt_gtr_tree_ll(&eval_ctx, &adj_sub, &edge_lens);
+        let mut candidates = Vec::with_capacity(self.starts);
+        candidates.push((ll0, adj_sub, edge_lens, gtr_stats));
+
+        for s in 1..self.starts {
+            let boot_u32 = multistart::bootstrap_site_weights(l, self.seed, s);
+            let boot_w: Vec<f64> = boot_u32.iter().map(|&w| w as f64).collect();
+            let (_, mut adj_s, _) = self.build_subquadratic_loads_and_backbone(
+                names, mat, bitmasks, &boot_w, &ones, n, l, l_eff, 1.0, 1.5, false,
+            );
+            let mut lens_s: HashMap<(usize, usize), f64> = HashMap::with_capacity(2 * n);
+            for (&u, nbs) in &adj_s {
+                for &v in nbs {
+                    if u < v {
+                        let t_init = if u < n {
+                            (loads[u] / l_eff.max(1.0)).clamp(1e-4, 1.5)
+                        } else if v < n {
+                            (loads[v] / l_eff.max(1.0)).clamp(1e-4, 1.5)
+                        } else {
+                            0.02
+                        };
+                        lens_s.insert((u, v), t_init);
+                    }
+                }
+            }
+            let stats_s = nt_gtr::refine_and_score_nt_gtr_mdl_full(
+                &mut adj_s,
+                &mut lens_s,
+                mat,
+                bitmasks,
+                n,
+                l,
+                l_eff,
+                self.empirical_alpha,
+                self.window_spr,
+            );
+            let ll_s = nt_gtr::eval_nt_gtr_tree_ll(&eval_ctx, &adj_s, &lens_s);
+            candidates.push((ll_s, adj_s, lens_s, stats_s));
+        }
+
+        let mut order: Vec<usize> = (0..candidates.len()).collect();
+        order.sort_by(|&a, &b| {
+            candidates[b]
+                .0
+                .partial_cmp(&candidates[a].0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cmp(&b))
+        });
+        let best_idx = order[0];
+        let orig_best_ll = candidates[best_idx].0;
+        let mut fused_adj = candidates[best_idx].1.clone();
+        let mut fused_lens = candidates[best_idx].2.clone();
+        let mut fused_ll = orig_best_ll;
+        let mut any_fused = false;
+
+        for &dk in &order[1..] {
+            let donor_idx = match multistart::CladeIndex::from_tree(&candidates[dk].1, n, &lh) {
+                Some(x) => x,
+                None => continue,
+            };
+            let mut target_idx = match multistart::CladeIndex::from_tree(&fused_adj, n, &lh) {
+                Some(x) => x,
+                None => break,
+            };
+            if target_idx.tree_topo_hash == donor_idx.tree_topo_hash {
+                continue;
+            }
+            let diffs = multistart::find_differing_shared_clades(&target_idx, &donor_idx, n);
+            for (tn, dn, _sz) in diffs.into_iter().take(64) {
+                if target_idx.clade_hash.get(&tn) != donor_idx.clade_hash.get(&dn) {
+                    continue;
+                }
+                if let Some((cand_adj, cand_lens)) = multistart::splice_donor_clade(
+                    &fused_adj,
+                    &fused_lens,
+                    &target_idx,
+                    tn,
+                    &candidates[dk].2,
+                    &donor_idx,
+                    dn,
+                    n,
+                ) {
+                    let cand_ll = nt_gtr::eval_nt_gtr_tree_ll(&eval_ctx, &cand_adj, &cand_lens);
+                    if cand_ll > fused_ll + 1e-4 {
+                        fused_adj = cand_adj;
+                        fused_lens = cand_lens;
+                        fused_ll = cand_ll;
+                        any_fused = true;
+                        if let Some(new_tidx) =
+                            multistart::CladeIndex::from_tree(&fused_adj, n, &lh)
+                        {
+                            target_idx = new_tidx;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if any_fused {
+            let polished_stats = nt_gtr::refine_and_score_nt_gtr_mdl_full(
+                &mut fused_adj,
+                &mut fused_lens,
+                mat,
+                bitmasks,
+                n,
+                l,
+                l_eff,
+                self.empirical_alpha,
+                self.window_spr,
+            );
+            let polished_ll = nt_gtr::eval_nt_gtr_tree_ll(&eval_ctx, &fused_adj, &fused_lens);
+            if polished_ll >= orig_best_ll - 1e-6 {
+                candidates.push((polished_ll, fused_adj, fused_lens, polished_stats));
+            }
+        }
+
+        let need_fitch_muts = self.detect_shunts && n >= 4;
+        let mut win_idx = 0usize;
+        let mut win_mdl = f64::INFINITY;
+        let mut win_ll = f64::NEG_INFINITY;
+        for (idx, (ll, cand_adj, _, cand_stats)) in candidates.iter().enumerate() {
+            let mut tmp_labels = labels_sub.clone();
+            let (adj_c, branches_c, _, _) = self.contract_unsupported_edges_mdl(
+                cand_adj.clone(),
+                bitmasks,
+                majority_state,
+                &loads,
+                n,
+                l,
+                l_eff,
+                ti_cost,
+                tv_cost,
+                tree_weights,
+                &mut tmp_labels,
+                true,
+                Some(cand_stats),
+                need_fitch_muts,
+            );
+            let mdl = self.compute_tree_total_mdl_nats(&adj_c, &branches_c, l_eff);
+            if mdl < win_mdl - 1e-6 || ((mdl - win_mdl).abs() <= 1e-6 && *ll > win_ll) {
+                win_mdl = mdl;
+                win_ll = *ll;
+                win_idx = idx;
+            }
+        }
+
+        let (_, best_adj, _, best_stats) = candidates.swap_remove(win_idx);
+        (loads, best_adj, labels_sub, Some(best_stats))
     }
 
     #[allow(clippy::too_many_arguments)]

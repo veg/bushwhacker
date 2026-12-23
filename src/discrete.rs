@@ -4717,6 +4717,63 @@ fn serialize_discrete_binary_newick(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn eval_discrete_tree_cost(
+    adj: &BTreeMap<usize, Vec<usize>>,
+    bitmasks: &[u32],
+    n: usize,
+    l: usize,
+    subst: &DiscreteSubstModel,
+) -> f64 {
+    if n < 3 || l == 0 {
+        return 0.0;
+    }
+    let root = match adj
+        .iter()
+        .find(|(&u, nbs)| u >= n && nbs.len() >= 3)
+        .map(|(&u, _)| u)
+    {
+        Some(r) => r,
+        None => return f64::INFINITY,
+    };
+    let mut order = vec![root];
+    let mut parent: HashMap<usize, usize> = HashMap::with_capacity(2 * n);
+    let mut head = 0usize;
+    while head < order.len() {
+        let u = order[head];
+        head += 1;
+        if let Some(nbs) = adj.get(&u) {
+            for &nb in nbs {
+                if nb != root && !parent.contains_key(&nb) {
+                    parent.insert(nb, u);
+                    order.push(nb);
+                }
+            }
+        }
+    }
+    let mut states: HashMap<usize, (Vec<u32>, f64)> = HashMap::with_capacity(2 * n);
+    for &u in order.iter().rev() {
+        if u < n {
+            states.insert(u, (bitmasks[u * l..(u + 1) * l].to_vec(), 0.0));
+        } else {
+            let p_opt = parent.get(&u).copied();
+            let chs: Vec<usize> = adj[&u]
+                .iter()
+                .copied()
+                .filter(|&nb| Some(nb) != p_opt)
+                .collect();
+            let owned: Vec<(Vec<u32>, f64)> = chs
+                .iter()
+                .filter_map(|c| states.remove(c))
+                .collect();
+            let refs: Vec<(&[u32], f64)> =
+                owned.iter().map(|(v, c)| (v.as_slice(), *c)).collect();
+            let comb = combine_discrete_children_refs(&refs, subst);
+            states.insert(u, comb);
+        }
+    }
+    states.get(&root).map(|x| x.1).unwrap_or(f64::INFINITY)
+}
+
 fn build_discrete_loads_and_backbone(
     names: &[String],
     mat: &[i8],
@@ -4727,6 +4784,8 @@ fn build_discrete_loads_and_backbone(
     chrom_ids: &[u16],
     subst: &DiscreteSubstModel,
     build_backbone: bool,
+    starts: usize,
+    seed: u64,
 ) -> (Vec<f64>, BTreeMap<usize, Vec<usize>>, BTreeMap<usize, String>) {
     let mut node_labels: BTreeMap<usize, String> =
         (0..n).map(|i| (i, names[i].clone())).collect();
@@ -4850,7 +4909,206 @@ fn build_discrete_loads_and_backbone(
                 2,
             );
         }
-        return (loads, adj, node_labels);
+        if starts <= 1 || n < 4 {
+            return (loads, adj, node_labels);
+        }
+
+        // Multi-start discrete MDL search + 128-bit XOR clade-hashed tree fusing
+        let lh = crate::multistart::leaf_hashes(n);
+        let cost0 = eval_discrete_tree_cost(&adj, bitmasks, n, l, subst);
+        let mut seen_init_hashes: HashSet<u128> = HashSet::new();
+        if let Some(idx0) = crate::multistart::CladeIndex::from_tree(&adj, n, &lh) {
+            seen_init_hashes.insert(idx0.tree_topo_hash);
+        }
+        let mut candidates: Vec<(f64, BTreeMap<usize, Vec<usize>>)> = Vec::with_capacity(starts);
+        candidates.push((cost0, adj));
+        let n_kicks = (n / 20).clamp(1, 24);
+        let dummy_lens: HashMap<(usize, usize), f64> = HashMap::new();
+
+        for s in 1..starts {
+            let boot_u32 = crate::multistart::bootstrap_site_weights(l, seed, s);
+            let boot_w: Vec<f64> = boot_u32
+                .iter()
+                .zip(subst.dist_weights.iter())
+                .map(|(&bw, &sw)| (bw as f64) * sw)
+                .collect();
+            #[cfg(not(target_arch = "wasm32"))]
+            let b_rows: Vec<Vec<f64>> = (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    let mut uw_r = vec![0.0_f64; n];
+                    let ri = &mat[i * l..(i + 1) * l];
+                    for j in (i + 1)..n {
+                        let rj = &mat[j * l..(j + 1) * l];
+                        uw_r[j] = discrete_leaf_dist(ri, rj, &boot_w, l_target, subst);
+                    }
+                    uw_r
+                })
+                .collect();
+            #[cfg(target_arch = "wasm32")]
+            let b_rows: Vec<Vec<f64>> = (0..n)
+                .map(|i| {
+                    let mut uw_r = vec![0.0_f64; n];
+                    let ri = &mat[i * l..(i + 1) * l];
+                    for j in (i + 1)..n {
+                        let rj = &mat[j * l..(j + 1) * l];
+                        uw_r[j] = discrete_leaf_dist(ri, rj, &boot_w, l_target, subst);
+                    }
+                    uw_r
+                })
+                .collect();
+            let mut boot_dist = vec![0.0_f64; n * n];
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    let du = b_rows[i][j];
+                    boot_dist[i * n + j] = du;
+                    boot_dist[j * n + i] = du;
+                }
+            }
+            let mut adj_s: BTreeMap<usize, Vec<usize>> =
+                (0..n).map(|i| (i, Vec::new())).collect();
+            let mut labels_s: BTreeMap<usize, String> =
+                (0..n).map(|i| (i, names[i].clone())).collect();
+            let mut next_s = n;
+            agglomerate_discrete_bionj_from_dist(
+                &all_ids,
+                boot_dist,
+                None,
+                subst,
+                &mut adj_s,
+                &mut labels_s,
+                &mut next_s,
+            );
+            if let Some(idxs) = crate::multistart::CladeIndex::from_tree(&adj_s, n, &lh) {
+                if !seen_init_hashes.insert(idxs.tree_topo_hash) {
+                    let mut rng = crate::multistart::SplitMix64::new(
+                        seed ^ ((s as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                    );
+                    let mut tmp_lens = HashMap::new();
+                    crate::multistart::apply_random_spr_kicks(
+                        &mut adj_s,
+                        &mut tmp_lens,
+                        n,
+                        n_kicks,
+                        &mut rng,
+                    );
+                }
+            }
+            refine_discrete_nni_mdl(
+                &mut adj_s,
+                bitmasks,
+                &loads,
+                n,
+                l,
+                l_eff,
+                chrom_ids,
+                subst,
+                3,
+            );
+            refine_discrete_spr_mdl(
+                &mut adj_s,
+                bitmasks,
+                &loads,
+                n,
+                l,
+                l_eff,
+                chrom_ids,
+                subst,
+                2,
+            );
+            refine_discrete_nni_mdl(
+                &mut adj_s,
+                bitmasks,
+                &loads,
+                n,
+                l,
+                l_eff,
+                chrom_ids,
+                subst,
+                2,
+            );
+            let cost_s = eval_discrete_tree_cost(&adj_s, bitmasks, n, l, subst);
+            candidates.push((cost_s, adj_s));
+        }
+
+        let mut order: Vec<usize> = (0..candidates.len()).collect();
+        order.sort_by(|&a, &b| {
+            candidates[a]
+                .0
+                .partial_cmp(&candidates[b].0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cmp(&b))
+        });
+        let best_idx = order[0];
+        let orig_best_cost = candidates[best_idx].0;
+        let mut fused_adj = candidates[best_idx].1.clone();
+        let mut fused_cost = orig_best_cost;
+        let mut any_fused = false;
+
+        for &dk in &order[1..] {
+            let donor_idx = match crate::multistart::CladeIndex::from_tree(&candidates[dk].1, n, &lh) {
+                Some(x) => x,
+                None => continue,
+            };
+            let mut target_idx = match crate::multistart::CladeIndex::from_tree(&fused_adj, n, &lh) {
+                Some(x) => x,
+                None => break,
+            };
+            if target_idx.tree_topo_hash == donor_idx.tree_topo_hash {
+                continue;
+            }
+            let diffs = crate::multistart::find_differing_shared_clades(&target_idx, &donor_idx, n);
+            for (tn, dn, _sz) in diffs.into_iter().take(128) {
+                if target_idx.clade_hash.get(&tn) != donor_idx.clade_hash.get(&dn) {
+                    continue;
+                }
+                if let Some((cand_adj, _)) = crate::multistart::splice_donor_clade(
+                    &fused_adj,
+                    &dummy_lens,
+                    &target_idx,
+                    tn,
+                    &dummy_lens,
+                    &donor_idx,
+                    dn,
+                    n,
+                ) {
+                    let cand_cost = eval_discrete_tree_cost(&cand_adj, bitmasks, n, l, subst);
+                    if cand_cost < fused_cost - 1e-6 {
+                        fused_adj = cand_adj;
+                        fused_cost = cand_cost;
+                        any_fused = true;
+                        if let Some(new_tidx) =
+                            crate::multistart::CladeIndex::from_tree(&fused_adj, n, &lh)
+                        {
+                            target_idx = new_tidx;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if any_fused {
+            refine_discrete_nni_mdl(
+                &mut fused_adj,
+                bitmasks,
+                &loads,
+                n,
+                l,
+                l_eff,
+                chrom_ids,
+                subst,
+                2,
+            );
+            let polished_cost = eval_discrete_tree_cost(&fused_adj, bitmasks, n, l, subst);
+            if polished_cost <= orig_best_cost + 1e-6 {
+                return (loads, fused_adj, node_labels);
+            }
+        }
+
+        let (_, best_adj) = candidates.swap_remove(best_idx);
+        return (loads, best_adj, node_labels);
     }
 
     // Sub-quadratic Voronoi landmark divide-and-conquer for N > 4,096 single cells
@@ -5118,6 +5376,8 @@ pub fn infer_discrete_mdl(
                 chrom_ids,
                 &subst,
                 false,
+                1,
+                engine.seed,
             );
             let (parsed_adj, parsed_labels) =
                 BushwhackerEngine::parse_newick_to_unrooted_adj(nwk, names)?;
@@ -5133,6 +5393,8 @@ pub fn infer_discrete_mdl(
                 chrom_ids,
                 &subst,
                 true,
+                engine.starts,
+                engine.seed,
             );
             (loads, built_adj, built_labels, true)
         };

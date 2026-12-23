@@ -53,6 +53,9 @@ fn print_usage(prog: &str) {
            --empirical-alpha            Ablation: estimate Gamma(alpha, alpha) rate shape from Fitch steps\n  \
            --window-spr                 Opt-in: multi-scale condensed-subtree windowed GTR+CAT8 SPR\n  \
                                          refinement for large nucleotide trees (default: off)\n  \
+           --starts <K>                 Multi-start search with K starting trees + 128-bit XOR\n  \
+                                         clade-hashed tree fusing (default: 1)\n  \
+           --seed <S>                   Deterministic PRNG seed for --starts > 1 (default: 0)\n  \
            --component <ID>             SQUINT: run specific homology component ID (default: all)\n  \
            --squint-scale <SCALE>       SQUINT: 'all' (GlobalFine + CladeLocalFine) or 'global-core'\n  \
            --region <SPEC>              SQUINT: slice columns (START-END, SEQ:START-END, nt:SEQ:START-END)\n  \
@@ -213,6 +216,8 @@ fn serialize_json(
     k_states: usize,
     feature_names: &[String],
     multi_components: Option<&[SquintComponentRun]>,
+    starts: usize,
+    seed: u64,
 ) -> String {
     let one_to_one_sites = alphabet_label != "nucleotide";
     let feature_names_json = if feature_names.is_empty() {
@@ -330,6 +335,9 @@ fn serialize_json(
         .collect();
 
     let mut extra_tail = String::new();
+    if starts > 1 {
+        extra_tail.push_str(&format!(",\n  \"starts\": {starts},\n  \"seed\": {seed}"));
+    }
     if let Some(ref sm) = res.squint_meta {
         if let Ok(sm_json) = serde_json::to_string_pretty(sm) {
             let indented = sm_json.replace('\n', "\n  ");
@@ -348,6 +356,8 @@ fn serialize_json(
                         cr.k_states,
                         &[],
                         None,
+                        starts,
+                        seed,
                     );
                     let trimmed = inner.trim().replace('\n', "\n    ");
                     format!("    {trimmed}")
@@ -414,6 +424,10 @@ fn main() {
     let mut no_mult_pen = false;
     let mut empirical_alpha = false;
     let mut window_spr = false;
+    let mut starts: usize = 1;
+    let mut starts_set = false;
+    let mut seed: u64 = 0;
+    let mut seed_set = false;
     let mut num_threads: Option<usize> = None;
     let mut squint_filters = SquintFilterOptions::default();
 
@@ -570,6 +584,34 @@ fn main() {
                 });
                 min_shunt_sites_set = true;
             }
+            "--starts" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Error: missing argument for --starts");
+                    process::exit(1);
+                }
+                starts = args[i].parse().unwrap_or_else(|_| {
+                    eprintln!("Error: invalid integer for --starts: {}", args[i]);
+                    process::exit(1);
+                });
+                if starts == 0 {
+                    eprintln!("Error: --starts must be >= 1");
+                    process::exit(1);
+                }
+                starts_set = true;
+            }
+            "--seed" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Error: missing argument for --seed");
+                    process::exit(1);
+                }
+                seed = args[i].parse().unwrap_or_else(|_| {
+                    eprintln!("Error: invalid non-negative integer for --seed: {}", args[i]);
+                    process::exit(1);
+                });
+                seed_set = true;
+            }
             "-T" | "--threads" => {
                 i += 1;
                 if i >= args.len() {
@@ -626,6 +668,8 @@ fn main() {
             ("--no-mult-pen", no_mult_pen),
             ("--empirical-alpha", empirical_alpha),
             ("--window-spr", window_spr),
+            ("--starts", starts_set),
+            ("--seed", seed_set),
             ("--component", squint_filters.component.is_some()),
             ("--squint-scale", squint_filters.scale.is_some()),
             ("--region", squint_filters.region.is_some()),
@@ -702,6 +746,8 @@ fn main() {
     engine.no_mult_pen = no_mult_pen;
     engine.empirical_alpha = empirical_alpha;
     engine.window_spr = window_spr;
+    engine.starts = starts;
+    engine.seed = seed;
 
     // The contract-tree input is shared by every inference path below; read it
     // once instead of duplicating the load in each branch.
@@ -1109,6 +1155,8 @@ fn main() {
             k_states,
             &feature_names,
             squint_multi_runs.as_deref(),
+            starts,
+            seed,
         );
         fs::write(&json_path, json_str).unwrap_or_else(|e| {
             eprintln!("Error writing JSON to '{json_path}': {e}");
