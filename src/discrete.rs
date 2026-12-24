@@ -4717,23 +4717,203 @@ fn serialize_discrete_binary_newick(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn eval_discrete_tree_cost(
+    adj: &BTreeMap<usize, Vec<usize>>,
+    bitmasks: &[u32],
+    n: usize,
+    l: usize,
+    subst: &DiscreteSubstModel,
+) -> f64 {
+    if n < 3 || l == 0 {
+        return 0.0;
+    }
+    let root = match adj
+        .iter()
+        .find(|(&u, nbs)| u >= n && nbs.len() >= 3)
+        .map(|(&u, _)| u)
+    {
+        Some(r) => r,
+        None => return f64::INFINITY,
+    };
+    let mut order = vec![root];
+    let mut parent: HashMap<usize, usize> = HashMap::with_capacity(2 * n);
+    let mut head = 0usize;
+    while head < order.len() {
+        let u = order[head];
+        head += 1;
+        if let Some(nbs) = adj.get(&u) {
+            for &nb in nbs {
+                if nb != root && !parent.contains_key(&nb) {
+                    parent.insert(nb, u);
+                    order.push(nb);
+                }
+            }
+        }
+    }
+    let mut states: HashMap<usize, (Vec<u32>, f64)> = HashMap::with_capacity(2 * n);
+    for &u in order.iter().rev() {
+        if u < n {
+            states.insert(u, (bitmasks[u * l..(u + 1) * l].to_vec(), 0.0));
+        } else {
+            let p_opt = parent.get(&u).copied();
+            let chs: Vec<usize> = adj[&u]
+                .iter()
+                .copied()
+                .filter(|&nb| Some(nb) != p_opt)
+                .collect();
+            let owned: Vec<(Vec<u32>, f64)> = chs
+                .iter()
+                .filter_map(|c| states.remove(c))
+                .collect();
+            let refs: Vec<(&[u32], f64)> =
+                owned.iter().map(|(v, c)| (v.as_slice(), *c)).collect();
+            let comb = combine_discrete_children_refs(&refs, subst);
+            states.insert(u, comb);
+        }
+    }
+    states.get(&root).map(|x| x.1).unwrap_or(f64::INFINITY)
+}
+
+/// Evaluate negative per-site parsimony step costs (`-steps[s]`) for discrete KH paired testing.
+fn eval_discrete_site_lls(
+    adj: &BTreeMap<usize, Vec<usize>>,
+    bitmasks: &[u32],
+    n: usize,
+    l: usize,
+    subst: &DiscreteSubstModel,
+) -> Vec<f64> {
+    if n < 3 || l == 0 {
+        return vec![0.0; l];
+    }
+    let root = match adj
+        .iter()
+        .find(|(&u, nbs)| u >= n && nbs.len() >= 3)
+        .map(|(&u, _)| u)
+    {
+        Some(r) => r,
+        None => return vec![f64::NEG_INFINITY; l],
+    };
+    let mut order = vec![root];
+    let mut parent: HashMap<usize, usize> = HashMap::with_capacity(2 * n);
+    let mut head = 0usize;
+    while head < order.len() {
+        let u = order[head];
+        head += 1;
+        if let Some(nbs) = adj.get(&u) {
+            for &nb in nbs {
+                if nb != root && !parent.contains_key(&nb) {
+                    parent.insert(nb, u);
+                    order.push(nb);
+                }
+            }
+        }
+    }
+    let all_m = subst.all_mask;
+    let k = subst.k;
+    let mut states: HashMap<usize, Vec<u32>> = HashMap::with_capacity(2 * n);
+    let mut steps = vec![0.0_f64; l];
+    for &u in order.iter().rev() {
+        if u < n {
+            states.insert(u, bitmasks[u * l..(u + 1) * l].to_vec());
+        } else {
+            let p_opt = parent.get(&u).copied();
+            let chs: Vec<usize> = adj[&u]
+                .iter()
+                .copied()
+                .filter(|&nb| Some(nb) != p_opt)
+                .collect();
+            if chs.is_empty() {
+                states.insert(u, vec![all_m; l]);
+                continue;
+            }
+            let mut cur = states.remove(&chs[0]).unwrap_or_else(|| vec![all_m; l]);
+            for &cn in &chs[1..] {
+                let mc = states.remove(&cn).unwrap_or_else(|| vec![all_m; l]);
+                match subst.mode {
+                    DiscreteMode::Unordered => {
+                        for s in 0..l {
+                            let b1 = cur[s];
+                            let b2 = mc[s];
+                            let inter = b1 & b2;
+                            if inter == 0 {
+                                cur[s] = b1 | b2;
+                                if b1 != all_m && b2 != all_m {
+                                    steps[s] += subst.dist_weights[s];
+                                }
+                            } else {
+                                cur[s] = inter;
+                            }
+                        }
+                    }
+                    DiscreteMode::Ordered => {
+                        for s in 0..l {
+                            let b1 = cur[s];
+                            let b2 = mc[s];
+                            if b1 == all_m {
+                                cur[s] = b2;
+                                continue;
+                            }
+                            if b2 == all_m {
+                                continue;
+                            }
+                            let inter = b1 & b2;
+                            if inter != 0 {
+                                cur[s] = inter;
+                            } else {
+                                let lo1 = b1.trailing_zeros() as usize;
+                                let hi1 = (31 - b1.leading_zeros() as usize).min(k.saturating_sub(1));
+                                let lo2 = b2.trailing_zeros() as usize;
+                                let hi2 = (31 - b2.leading_zeros() as usize).min(k.saturating_sub(1));
+                                let (gap, hull) = if hi1 < lo2 {
+                                    (lo2 - hi1, interval_mask(hi1, lo2))
+                                } else {
+                                    (lo1 - hi2, interval_mask(hi2, lo1))
+                                };
+                                steps[s] += (gap as f64) * subst.dist_weights[s];
+                                cur[s] = hull;
+                            }
+                        }
+                    }
+                }
+            }
+            states.insert(u, cur);
+        }
+    }
+    for v in &mut steps {
+        *v = -*v;
+    }
+    steps
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_discrete_loads_and_backbone(
     names: &[String],
     mat: &[i8],
     bitmasks: &[u32],
+    majority_state: &[i8],
     n: usize,
     l: usize,
     l_eff: f64,
     chrom_ids: &[u16],
     subst: &DiscreteSubstModel,
     build_backbone: bool,
-) -> (Vec<f64>, BTreeMap<usize, Vec<usize>>, BTreeMap<usize, String>) {
+    starts: usize,
+    auto_starts: bool,
+    seed: u64,
+    early_stop: bool,
+    fast_mode: bool,
+) -> (
+    Vec<f64>,
+    BTreeMap<usize, Vec<usize>>,
+    BTreeMap<usize, String>,
+    Option<crate::multistart::SearchHeuristicMeta>,
+) {
     let mut node_labels: BTreeMap<usize, String> =
         (0..n).map(|i| (i, names[i].clone())).collect();
     let mut adj: BTreeMap<usize, Vec<usize>> = (0..n).map(|i| (i, Vec::new())).collect();
 
     if n == 1 {
-        return (vec![0.5; 1], adj, node_labels);
+        return (vec![0.5; 1], adj, node_labels, None);
     }
 
     let l_target = subst.l_eff_seg;
@@ -4802,7 +4982,7 @@ fn build_discrete_loads_and_backbone(
         }
 
         if !build_backbone {
-            return (loads, adj, node_labels);
+            return (loads, adj, node_labels, None);
         }
         let all_ids: Vec<usize> = (0..n).collect();
         let mut next_node = n;
@@ -4815,42 +4995,350 @@ fn build_discrete_loads_and_backbone(
             &mut node_labels,
             &mut next_node,
         );
+        let lh = crate::multistart::leaf_hashes(n);
+        let init_splits_0 = if (auto_starts || starts > 1) && n >= 4 {
+            crate::multistart::unrooted_split_hashes(&adj, n, &lh)
+        } else {
+            HashSet::new()
+        };
+        let use_kh = early_stop || fast_mode;
+        let site_wts = if use_kh {
+            vec![1.0_f64; l]
+        } else {
+            Vec::new()
+        };
+        let mut total_kh_stops = 0usize;
+        let refine_discrete = |target_adj: &mut BTreeMap<usize, Vec<usize>>| -> usize {
+            let mut stops = 0usize;
+            let nni1 = if fast_mode { 2 } else { 3 };
+            refine_discrete_nni_mdl(target_adj, bitmasks, &loads, n, l, l_eff, chrom_ids, subst, nni1);
+            let prev_ll = if use_kh {
+                eval_discrete_site_lls(target_adj, bitmasks, n, l, subst)
+            } else {
+                Vec::new()
+            };
+            let spr_rounds = if fast_mode { 1 } else { 2 };
+            refine_discrete_spr_mdl(target_adj, bitmasks, &loads, n, l, l_eff, chrom_ids, subst, spr_rounds);
+            let mut run_nni2 = !fast_mode;
+            if run_nni2 && use_kh {
+                let cur_ll = eval_discrete_site_lls(target_adj, bitmasks, n, l, subst);
+                if crate::multistart::should_kh_early_stop(&prev_ll, &cur_ll, &site_wts, l_eff, fast_mode) {
+                    stops += 1;
+                    run_nni2 = false;
+                }
+            }
+            if run_nni2 {
+                refine_discrete_nni_mdl(target_adj, bitmasks, &loads, n, l, l_eff, chrom_ids, subst, 2);
+            } else if fast_mode {
+                stops += 1;
+            }
+            stops
+        };
         if n >= 4 {
-            refine_discrete_nni_mdl(
-                &mut adj,
-                bitmasks,
-                &loads,
-                n,
-                l,
-                l_eff,
-                chrom_ids,
-                subst,
-                3,
-            );
-            refine_discrete_spr_mdl(
-                &mut adj,
-                bitmasks,
-                &loads,
-                n,
-                l,
-                l_eff,
-                chrom_ids,
-                subst,
-                2,
-            );
-            refine_discrete_nni_mdl(
-                &mut adj,
-                bitmasks,
-                &loads,
-                n,
-                l,
-                l_eff,
-                chrom_ids,
-                subst,
-                2,
-            );
+            total_kh_stops += refine_discrete(&mut adj);
         }
-        return (loads, adj, node_labels);
+        let want_multi = (auto_starts || starts > 1) && n >= 4;
+        if !want_multi {
+            let meta = if use_kh {
+                Some(crate::multistart::SearchHeuristicMeta {
+                    starts_mode: "fixed".to_string(),
+                    starts_requested: 1,
+                    starts_executed: 1,
+                    seed,
+                    early_stop: use_kh,
+                    fast_mode,
+                    initial_boot_nrf: 0.0,
+                    start0_resolvability: 0.0,
+                    difficulty_score: 0.0,
+                    difficulty_regime: "single_start".to_string(),
+                    clade_fuses_accepted: 0,
+                    kh_early_stops: total_kh_stops,
+                })
+            } else {
+                None
+            };
+            return (loads, adj, node_labels, meta);
+        }
+
+        let resolved_0 = {
+            let mut tmp_labels = node_labels.clone();
+            let (_ac, bc, _, _, _) = contract_discrete_edges_mdl(
+                adj.clone(),
+                bitmasks,
+                majority_state,
+                &loads,
+                n,
+                l,
+                l_eff,
+                chrom_ids,
+                subst,
+                &mut tmp_labels,
+                true,
+            );
+            bc.iter().filter(|b| b.is_internal).count()
+        };
+        let max_bin_splits = n.saturating_sub(3).max(1) as f64;
+        let rho_res = ((resolved_0 as f64) / max_bin_splits).clamp(0.0, 1.0);
+
+        let build_disc_boot_start = |s_idx: usize|
+         -> BTreeMap<usize, Vec<usize>> {
+            let boot_u32 = crate::multistart::bootstrap_site_weights(l, seed, s_idx);
+            let boot_w: Vec<f64> = boot_u32
+                .iter()
+                .zip(subst.dist_weights.iter())
+                .map(|(&bw, &sw)| (bw as f64) * sw)
+                .collect();
+            #[cfg(not(target_arch = "wasm32"))]
+            let b_rows: Vec<Vec<f64>> = (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    let mut uw_r = vec![0.0_f64; n];
+                    let ri = &mat[i * l..(i + 1) * l];
+                    for j in (i + 1)..n {
+                        let rj = &mat[j * l..(j + 1) * l];
+                        uw_r[j] = discrete_leaf_dist(ri, rj, &boot_w, l_target, subst);
+                    }
+                    uw_r
+                })
+                .collect();
+            #[cfg(target_arch = "wasm32")]
+            let b_rows: Vec<Vec<f64>> = (0..n)
+                .map(|i| {
+                    let mut uw_r = vec![0.0_f64; n];
+                    let ri = &mat[i * l..(i + 1) * l];
+                    for j in (i + 1)..n {
+                        let rj = &mat[j * l..(j + 1) * l];
+                        uw_r[j] = discrete_leaf_dist(ri, rj, &boot_w, l_target, subst);
+                    }
+                    uw_r
+                })
+                .collect();
+            let mut boot_dist = vec![0.0_f64; n * n];
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    let du = b_rows[i][j];
+                    boot_dist[i * n + j] = du;
+                    boot_dist[j * n + i] = du;
+                }
+            }
+            let mut adj_s: BTreeMap<usize, Vec<usize>> =
+                (0..n).map(|i| (i, Vec::new())).collect();
+            let mut labels_s: BTreeMap<usize, String> =
+                (0..n).map(|i| (i, names[i].clone())).collect();
+            let mut next_s = n;
+            agglomerate_discrete_bionj_from_dist(
+                &all_ids,
+                boot_dist,
+                None,
+                subst,
+                &mut adj_s,
+                &mut labels_s,
+                &mut next_s,
+            );
+            adj_s
+        };
+
+        let mut seen_init_hashes: HashSet<u128> = HashSet::new();
+        if let Some(idx0) = crate::multistart::CladeIndex::from_tree(&adj, n, &lh) {
+            seen_init_hashes.insert(idx0.tree_topo_hash);
+        }
+        let n_probes = if auto_starts {
+            2
+        } else {
+            starts.saturating_sub(1).min(2)
+        };
+        let mut probe_trees = Vec::with_capacity(n_probes);
+        let mut probe_split_sets = Vec::with_capacity(n_probes + 1);
+        probe_split_sets.push(init_splits_0);
+        for ps in 1..=n_probes {
+            let pa = build_disc_boot_start(ps);
+            probe_split_sets.push(crate::multistart::unrooted_split_hashes(&pa, n, &lh));
+            probe_trees.push(pa);
+        }
+        let delta_boot = crate::multistart::mean_pairwise_nrf(&probe_split_sets, n);
+        let (difficulty_score, difficulty_regime, k_auto) =
+            crate::multistart::classify_difficulty_and_allocate_starts(n, delta_boot, resolved_0);
+        let k_eff = if auto_starts { k_auto } else { starts };
+        let starts_mode = if auto_starts { "auto" } else { "fixed" };
+        let starts_requested = if auto_starts { 0 } else { starts };
+
+        if k_eff <= 1 {
+            let meta = Some(crate::multistart::SearchHeuristicMeta {
+                starts_mode: starts_mode.to_string(),
+                starts_requested,
+                starts_executed: 1,
+                seed,
+                early_stop: use_kh,
+                fast_mode,
+                initial_boot_nrf: delta_boot,
+                start0_resolvability: rho_res,
+                difficulty_score,
+                difficulty_regime: difficulty_regime.to_string(),
+                clade_fuses_accepted: 0,
+                kh_early_stops: total_kh_stops,
+            });
+            return (loads, adj, node_labels, meta);
+        }
+
+        // Multi-start discrete MDL search + 128-bit XOR clade-hashed tree fusing
+        let cost0 = eval_discrete_tree_cost(&adj, bitmasks, n, l, subst);
+        let start0_topo = crate::multistart::CladeIndex::from_tree(&adj, n, &lh)
+            .map(|x| x.tree_topo_hash);
+        let site_ll_0 = if use_kh {
+            eval_discrete_site_lls(&adj, bitmasks, n, l, subst)
+        } else {
+            Vec::new()
+        };
+        let mut candidates: Vec<(f64, BTreeMap<usize, Vec<usize>>)> = Vec::with_capacity(k_eff + 1);
+        candidates.push((cost0, adj));
+        let dummy_lens: HashMap<(usize, usize), f64> = HashMap::new();
+
+        let mut probe_iter = probe_trees.into_iter();
+        let mut starts_executed = 1usize;
+        let mut s12_redundant = 0usize;
+        let n_kicks = (n / 20).clamp(1, 24);
+        for s in 1..k_eff {
+            let mut adj_s = if let Some(pa) = probe_iter.next() {
+                pa
+            } else {
+                build_disc_boot_start(s)
+            };
+            if let Some(idxs) = crate::multistart::CladeIndex::from_tree(&adj_s, n, &lh) {
+                if !seen_init_hashes.insert(idxs.tree_topo_hash) {
+                    let mut rng = crate::multistart::SplitMix64::new(
+                        seed ^ ((s as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                    );
+                    let mut tmp_lens = HashMap::new();
+                    crate::multistart::apply_random_spr_kicks(
+                        &mut adj_s,
+                        &mut tmp_lens,
+                        n,
+                        n_kicks,
+                        &mut rng,
+                    );
+                }
+            }
+            total_kh_stops += refine_discrete(&mut adj_s);
+            let cost_s = eval_discrete_tree_cost(&adj_s, bitmasks, n, l, subst);
+            starts_executed += 1;
+
+            if use_kh && s <= 2 && k_eff > 3 {
+                let idxs = crate::multistart::CladeIndex::from_tree(&adj_s, n, &lh);
+                let same_topo = start0_topo.is_some()
+                    && idxs.as_ref().map(|x| x.tree_topo_hash) == start0_topo;
+                let much_worse = if !same_topo && cost_s > cost0 + 1e-6 {
+                    let sll_s = eval_discrete_site_lls(&adj_s, bitmasks, n, l, subst);
+                    let kh = crate::multistart::kh_paired_test(&site_ll_0, &sll_s, &site_wts);
+                    kh.z_score < -1.5
+                } else {
+                    false
+                };
+                if same_topo || much_worse {
+                    s12_redundant += 1;
+                }
+            }
+            candidates.push((cost_s, adj_s));
+            if use_kh && s == 2 && k_eff > 3 && s12_redundant == 2 {
+                total_kh_stops += 1;
+                break;
+            }
+        }
+
+        let mut order: Vec<usize> = (0..candidates.len()).collect();
+        order.sort_by(|&a, &b| {
+            candidates[a]
+                .0
+                .partial_cmp(&candidates[b].0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cmp(&b))
+        });
+        let best_idx = order[0];
+        let orig_best_cost = candidates[best_idx].0;
+        let mut fused_adj = candidates[best_idx].1.clone();
+        let mut fused_cost = orig_best_cost;
+        let mut clade_fuses_accepted = 0usize;
+
+        for &dk in &order[1..] {
+            let donor_idx = match crate::multistart::CladeIndex::from_tree(&candidates[dk].1, n, &lh) {
+                Some(x) => x,
+                None => continue,
+            };
+            let mut target_idx = match crate::multistart::CladeIndex::from_tree(&fused_adj, n, &lh) {
+                Some(x) => x,
+                None => break,
+            };
+            if target_idx.tree_topo_hash == donor_idx.tree_topo_hash {
+                continue;
+            }
+            let diffs = crate::multistart::find_differing_shared_clades(&target_idx, &donor_idx, n);
+            for (tn, dn, _sz) in diffs.into_iter().take(128) {
+                if target_idx.clade_hash.get(&tn) != donor_idx.clade_hash.get(&dn) {
+                    continue;
+                }
+                if let Some((cand_adj, _)) = crate::multistart::splice_donor_clade(
+                    &fused_adj,
+                    &dummy_lens,
+                    &target_idx,
+                    tn,
+                    &dummy_lens,
+                    &donor_idx,
+                    dn,
+                    n,
+                ) {
+                    let cand_cost = eval_discrete_tree_cost(&cand_adj, bitmasks, n, l, subst);
+                    if cand_cost < fused_cost - 1e-6 {
+                        fused_adj = cand_adj;
+                        fused_cost = cand_cost;
+                        clade_fuses_accepted += 1;
+                        if let Some(new_tidx) =
+                            crate::multistart::CladeIndex::from_tree(&fused_adj, n, &lh)
+                        {
+                            target_idx = new_tidx;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let final_adj = if clade_fuses_accepted > 0 {
+            refine_discrete_nni_mdl(
+                &mut fused_adj,
+                bitmasks,
+                &loads,
+                n,
+                l,
+                l_eff,
+                chrom_ids,
+                subst,
+                2,
+            );
+            let polished_cost = eval_discrete_tree_cost(&fused_adj, bitmasks, n, l, subst);
+            if polished_cost <= orig_best_cost + 1e-6 {
+                fused_adj
+            } else {
+                candidates.swap_remove(best_idx).1
+            }
+        } else {
+            candidates.swap_remove(best_idx).1
+        };
+
+        let meta = Some(crate::multistart::SearchHeuristicMeta {
+            starts_mode: starts_mode.to_string(),
+            starts_requested,
+            starts_executed,
+            seed,
+            early_stop: use_kh,
+            fast_mode,
+            initial_boot_nrf: delta_boot,
+            start0_resolvability: rho_res,
+            difficulty_score,
+            difficulty_regime: difficulty_regime.to_string(),
+            clade_fuses_accepted,
+            kh_early_stops: total_kh_stops,
+        });
+        return (loads, final_adj, node_labels, meta);
     }
 
     // Sub-quadratic Voronoi landmark divide-and-conquer for N > 4,096 single cells
@@ -4916,7 +5404,7 @@ fn build_discrete_loads_and_backbone(
     }
 
     if !build_backbone {
-        return (loads, adj, node_labels);
+        return (loads, adj, node_labels, None);
     }
 
     let mut seqs_map: HashMap<usize, Vec<u32>> = HashMap::new();
@@ -5077,7 +5565,7 @@ fn build_discrete_loads_and_backbone(
         );
     }
 
-    (loads, adj, node_labels)
+    (loads, adj, node_labels, None)
 }
 
 /// Primary entry point for general `K`-state `Unordered` (`--discrete`) or `Ordered` (`--ordered`)
@@ -5106,35 +5594,47 @@ pub fn infer_discrete_mdl(
     let l_eff = ((total_valid as f64) / (n as f64)).clamp(1.0, l as f64);
     let subst = estimate_discrete_subst_model(char_mat, mode);
 
-    let (terminal_loads, mut adj, node_labels, expand_hubs) =
+    let (terminal_loads, mut adj, node_labels, expand_hubs, mut search_meta) =
         if let Some((nwk, exp_hubs)) = starting_newick {
-            let (loads, _, _) = build_discrete_loads_and_backbone(
+            let (loads, _, _, _) = build_discrete_loads_and_backbone(
                 names,
                 mat,
                 bitmasks,
+                majority_state,
                 n,
                 l,
                 l_eff,
                 chrom_ids,
                 &subst,
                 false,
+                1,
+                false,
+                engine.seed,
+                false,
+                false,
             );
             let (parsed_adj, parsed_labels) =
                 BushwhackerEngine::parse_newick_to_unrooted_adj(nwk, names)?;
-            (loads, parsed_adj, parsed_labels, exp_hubs)
+            (loads, parsed_adj, parsed_labels, exp_hubs, None)
         } else {
-            let (loads, built_adj, built_labels) = build_discrete_loads_and_backbone(
+            let (loads, built_adj, built_labels, meta) = build_discrete_loads_and_backbone(
                 names,
                 mat,
                 bitmasks,
+                majority_state,
                 n,
                 l,
                 l_eff,
                 chrom_ids,
                 &subst,
                 true,
+                engine.starts,
+                engine.auto_starts,
+                engine.seed,
+                engine.early_stop,
+                engine.fast_mode,
             );
-            (loads, built_adj, built_labels, true)
+            (loads, built_adj, built_labels, true, meta)
         };
 
     let pre_step3_adj = adj.clone();
@@ -5346,6 +5846,12 @@ pub fn infer_discrete_mdl(
         }
     }
     let n_int = branches.iter().filter(|b| b.is_internal).count();
+    if let Some(ref mut sm) = search_meta {
+        if sm.difficulty_regime == "single_start" {
+            sm.start0_resolvability =
+                (n_int as f64) / (n.saturating_sub(3).max(1) as f64);
+        }
+    }
     let newick = serialize_discrete_newick(&adj, names, &branches, n);
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -5379,6 +5885,8 @@ pub fn infer_discrete_mdl(
         runtime_sec,
         site_weights: subst.dist_weights,
         terminal_loads,
+        squint_meta: None,
+        search_meta,
     })
 }
 

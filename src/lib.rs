@@ -18,8 +18,10 @@ use std::time::Instant;
 use wasm_bindgen::prelude::*;
 
 pub mod discrete;
+pub mod multistart;
 pub mod nt_gtr;
 pub mod protein;
+pub mod squint;
 
 /// Configure the global Rayon worker thread pool on native targets (`-T` / `--threads`).
 pub fn configure_thread_pool(num_threads: usize) {
@@ -313,6 +315,10 @@ pub struct BushwhackerResult {
     pub runtime_sec: f64,
     pub site_weights: Vec<f64>,
     pub terminal_loads: Vec<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub squint_meta: Option<squint::SquintResultMeta>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub search_meta: Option<multistart::SearchHeuristicMeta>,
 }
 
 // ---------------------------------------------------------------------------
@@ -406,9 +412,13 @@ pub const IS_PURINE: [u8; 4] = [1, 0, 1, 0];
 /// Translate a 6-bit encoded codon `(b0 << 4) | (b1 << 2) | b2` (where A=0, C=1, G=2, T=3)
 /// into its single-letter amino acid (or b'*' for stop).
 #[inline]
-pub fn translate_codon_idx(idx: u8) -> u8 {
+pub fn translate_codon_idx_code(idx: u8, mito_tga_trp: bool) -> u8 {
     // 64 codons in order AAA(0), AAC(1), AAG(2), AAT(3), ACA(4), ...
+    // Index 56 = (3 << 4) | (2 << 2) | 0 = TGA ('*' in universal, 'W' in vertebrate/yeast/mold mito).
     const TABLE: &[u8; 64] = b"KNKNTTTTRSRSIIMIQHQHPPPPRRRRLLLLEDEDAAAAGGGGVVVV*Y*YSSSS*CWCLFLF";
+    if idx == 56 && mito_tga_trp {
+        return b'W';
+    }
     if (idx as usize) < 64 {
         TABLE[idx as usize]
     } else {
@@ -417,12 +427,22 @@ pub fn translate_codon_idx(idx: u8) -> u8 {
 }
 
 #[inline]
-pub fn translate_bases(b0: i8, b1: i8, b2: i8) -> u8 {
+pub fn translate_codon_idx(idx: u8) -> u8 {
+    translate_codon_idx_code(idx, false)
+}
+
+#[inline]
+pub fn translate_bases_code(b0: i8, b1: i8, b2: i8, mito_tga_trp: bool) -> u8 {
     if b0 < 0 || b1 < 0 || b2 < 0 {
         return b'X';
     }
     let idx = ((b0 as u8) << 4) | ((b1 as u8) << 2) | (b2 as u8);
-    translate_codon_idx(idx)
+    translate_codon_idx_code(idx, mito_tga_trp)
+}
+
+#[inline]
+pub fn translate_bases(b0: i8, b1: i8, b2: i8) -> u8 {
+    translate_bases_code(b0, b1, b2, false)
 }
 
 #[inline]
@@ -1048,6 +1068,15 @@ pub fn detect_coding_frame_and_weights(
     n: usize,
     l: usize,
 ) -> (Vec<f64>, Vec<f64>, bool) {
+    detect_coding_frame_and_weights_code(mat, n, l, false)
+}
+
+pub fn detect_coding_frame_and_weights_code(
+    mat: &[i8],
+    n: usize,
+    l: usize,
+    mito_tga_trp: bool,
+) -> (Vec<f64>, Vec<f64>, bool) {
     let mut dist_weights = vec![1.0_f64; l];
     let mut tree_weights = vec![1.0_f64; l];
     let mut is_coding = false;
@@ -1065,7 +1094,7 @@ pub fn detect_coding_frame_and_weights(
                 let b2 = row[3 * c + 2];
                 if b0 >= 0 && b1 >= 0 && b2 >= 0 {
                     valid_codons += 1;
-                    if translate_bases(b0, b1, b2) == b'*' {
+                    if translate_bases_code(b0, b1, b2, mito_tga_trp) == b'*' {
                         stop_count += 1;
                     }
                 }
@@ -1087,7 +1116,7 @@ pub fn detect_coding_frame_and_weights(
                     if b0 >= 0 && b1 >= 0 && b2 >= 0 {
                         let idx = ((b0 as u8) << 4) | ((b1 as u8) << 2) | (b2 as u8);
                         cod_mask |= 1_u64 << idx;
-                        let aa = translate_codon_idx(idx);
+                        let aa = translate_codon_idx_code(idx, mito_tga_trp);
                         let aa_bit = if aa == b'*' {
                             26
                         } else {
@@ -1144,6 +1173,13 @@ pub struct BushwhackerEngine {
     pub discrete_mode: Option<discrete::DiscreteMode>,
     pub no_mult_pen: bool,
     pub empirical_alpha: bool,
+    pub mito_tga_trp: bool,
+    pub window_spr: bool,
+    pub starts: usize,
+    pub auto_starts: bool,
+    pub seed: u64,
+    pub early_stop: bool,
+    pub fast_mode: bool,
 }
 
 impl Default for BushwhackerEngine {
@@ -1157,6 +1193,13 @@ impl Default for BushwhackerEngine {
             discrete_mode: None,
             no_mult_pen: false,
             empirical_alpha: false,
+            mito_tga_trp: false,
+            window_spr: false,
+            starts: 1,
+            auto_starts: false,
+            seed: 0,
+            early_stop: false,
+            fast_mode: false,
         }
     }
 }
@@ -1191,6 +1234,13 @@ impl BushwhackerEngine {
             discrete_mode: None,
             no_mult_pen: false,
             empirical_alpha: false,
+            mito_tga_trp: false,
+            window_spr: false,
+            starts: 1,
+            auto_starts: false,
+            seed: 0,
+            early_stop: false,
+            fast_mode: false,
         }
     }
 
@@ -1228,17 +1278,34 @@ impl BushwhackerEngine {
 
         let (ti_cost, tv_cost) = self.estimate_subst_surprise(&mat, n, l);
         let (_, _, is_coding) = if self.coding_aware {
-            detect_coding_frame_and_weights(&mat, n, l)
+            detect_coding_frame_and_weights_code(&mat, n, l, self.mito_tga_trp)
         } else {
             (vec![1.0; l], vec![1.0; l], false)
         };
         let tree_weights = vec![1.0; l];
 
         // Step 1 & 2: Exact Jin-Nei BioNJ + 64-site SoA GTR+CAT8 Eigen-Felsenstein-Rissanen MDL backbone
-        let (terminal_loads, mut adj, node_labels, gtr_edge_stats) =
-            self.build_nt_gtr_loads_and_backbone(names, &mat, &bitmasks, n, l, l_eff);
+        let (
+            terminal_loads,
+            mut adj,
+            node_labels,
+            mut gtr_edge_stats,
+            mut search_meta,
+            fallback_start0,
+        ) = self.build_nt_gtr_loads_and_backbone(
+            names,
+            &mat,
+            &bitmasks,
+            &majority_state,
+            n,
+            l,
+            l_eff,
+            ti_cost,
+            tv_cost,
+            &tree_weights,
+        );
 
-        let pre_step3_adj = adj.clone();
+        let mut pre_step3_adj = adj.clone();
         let need_fitch_muts = self.detect_shunts && n >= 4;
 
         // Step 3: MDL Edge Contraction + Polytomy Hub Clique Expansion
@@ -1260,48 +1327,15 @@ impl BushwhackerEngine {
         );
         adj = adj_c;
 
-        // Build the strict binary refinement of the MDL-certified tree `adj` (preserving 100% of
-        // certified positive-MDL splits; when `gtr_edge_stats` is present and `pre_step3_adj` is
-        // already binary, `pre_step3_adj` is an exact topological refinement of `adj`).
-        let bin_adj = if gtr_edge_stats.is_some()
-            && pre_step3_adj
-                .iter()
-                .all(|(&u, nbs)| u < n || nbs.is_empty() || nbs.len() == 3)
-        {
-            pre_step3_adj
-        } else {
-            self.build_binary_refinement_from_mdl(
-                &adj,
-                &pre_step3_adj,
-                &bitmasks,
-                &terminal_loads,
-                n,
-                l,
-                l_eff,
-                ti_cost,
-                tv_cost,
-                &tree_weights,
-            )
-        };
-        let binary_newick = self.serialize_binary_newick(
-            &bin_adj,
-            names,
-            &bitmasks,
-            &majority_state,
-            &terminal_loads,
-            n,
-            l,
-            l_eff,
-            gtr_edge_stats.as_ref().map(|x| &x.0),
-        );
         // Refresh node labels for any hub-expanded nodes
-        let mut full_labels = node_labels;
+        let mut full_labels = node_labels.clone();
         for &u in adj.keys() {
             full_labels.entry(u).or_insert_with(|| format!("N{u}"));
         }
 
         // Step 4: Dual-Mode Residual Shunt Peeling + Coordinate-Descent Re-Verification
         let mut shunts = Vec::new();
+        let mut masked_any_stage4 = false;
         if self.detect_shunts && n >= 4 {
             shunts = self.peel_residual_shunts_mdl(
                 &adj,
@@ -1346,6 +1380,7 @@ impl BushwhackerEngine {
                     }
                 }
                 if masked_any {
+                    masked_any_stage4 = true;
                     let (adj_re, branches_re, _, _) = self.contract_unsupported_edges_mdl(
                         adj,
                         &masked_bitmasks,
@@ -1368,10 +1403,143 @@ impl BushwhackerEngine {
             }
         }
 
-        // Step 5: MDL bit/nat budgets & Newick serialization
+        // Step 5: MDL bit/nat budgets & post-Stage-4 monotonicity guard
+        let mut backbone_nats = self.compute_tree_total_mdl_nats(&adj, &branches, l_eff);
+        if masked_any_stage4 {
+            if let Some((adj0, stats0)) = fallback_start0 {
+                let mut lbl0 = node_labels.clone();
+                let (mut adj0_c, mut br0, _, em0) = self.contract_unsupported_edges_mdl(
+                    adj0.clone(),
+                    &bitmasks,
+                    &majority_state,
+                    &terminal_loads,
+                    n,
+                    l,
+                    l_eff,
+                    ti_cost,
+                    tv_cost,
+                    &tree_weights,
+                    &mut lbl0,
+                    true,
+                    Some(&stats0),
+                    need_fitch_muts,
+                );
+                for &u in adj0_c.keys() {
+                    lbl0.entry(u).or_insert_with(|| format!("N{u}"));
+                }
+                let sh0 = self.peel_residual_shunts_mdl(
+                    &adj0_c,
+                    &lbl0,
+                    &bitmasks,
+                    &majority_state,
+                    &terminal_loads,
+                    &em0,
+                    n,
+                    l,
+                    l_eff,
+                    ti_cost,
+                    tv_cost,
+                    &mat,
+                    is_coding,
+                );
+                let int_sh0: Vec<&ShuntEdge> = sh0
+                    .iter()
+                    .filter(|s| {
+                        s.mode == "INTERVAL"
+                            && s.interval_span.is_some()
+                            && s.net_mdl_gain_nats >= 15.0
+                    })
+                    .collect();
+                if !int_sh0.is_empty() {
+                    let mut mb0 = bitmasks.clone();
+                    let mut ma0 = false;
+                    for sh in int_sh0 {
+                        if let Some((a_sp, b_sp)) = sh.interval_span {
+                            let rec_node = if sh.node_u < n {
+                                Some(sh.node_u)
+                            } else if sh.node_v < n {
+                                Some(sh.node_v)
+                            } else {
+                                None
+                            };
+                            if let Some(r_idx) = rec_node {
+                                let row = &mut mb0[r_idx * l..(r_idx + 1) * l];
+                                for s_i in a_sp..=b_sp.min(l - 1) {
+                                    row[s_i] = 15;
+                                }
+                                ma0 = true;
+                            }
+                        }
+                    }
+                    if ma0 {
+                        let (adj_re0, br_re0, _, _) = self.contract_unsupported_edges_mdl(
+                            adj0_c,
+                            &mb0,
+                            &majority_state,
+                            &terminal_loads,
+                            n,
+                            l,
+                            l_eff,
+                            ti_cost,
+                            tv_cost,
+                            &tree_weights,
+                            &mut lbl0,
+                            false,
+                            None,
+                            true,
+                        );
+                        adj0_c = adj_re0;
+                        br0 = br_re0;
+                    }
+                }
+                let backbone_nats_0 = self.compute_tree_total_mdl_nats(&adj0_c, &br0, l_eff);
+                if backbone_nats_0 < backbone_nats - 1e-6 {
+                    adj = adj0_c;
+                    full_labels = lbl0;
+                    branches = br0;
+                    shunts = sh0;
+                    pre_step3_adj = adj0;
+                    gtr_edge_stats = Some(stats0);
+                    backbone_nats = backbone_nats_0;
+                }
+            }
+        }
+
+        // Build the strict binary refinement of the MDL-certified tree `adj`.
+        let bin_adj = if gtr_edge_stats.is_some()
+            && pre_step3_adj
+                .iter()
+                .all(|(&u, nbs)| u < n || nbs.is_empty() || nbs.len() == 3)
+        {
+            pre_step3_adj
+        } else {
+            self.build_binary_refinement_from_mdl(
+                &adj,
+                &pre_step3_adj,
+                &bitmasks,
+                &terminal_loads,
+                n,
+                l,
+                l_eff,
+                ti_cost,
+                tv_cost,
+                &tree_weights,
+            )
+        };
+        let binary_newick = self.serialize_binary_newick(
+            &bin_adj,
+            names,
+            &bitmasks,
+            &majority_state,
+            &terminal_loads,
+            n,
+            l,
+            l_eff,
+            gtr_edge_stats.as_ref().map(|x| &x.0),
+        );
+
         let raw_nats = (n as f64) * l_eff * 4.0_f64.ln();
         let star_nats = self.compute_star_tree_mdl_nats(&bitmasks, n, l, l_eff);
-        let backbone_nats = self.compute_tree_total_mdl_nats(&adj, &branches, l_eff);
         let shunt_gain_total: f64 = shunts.iter().map(|s| s.net_mdl_gain_nats).sum();
         let full_graph_nats = (l_eff * 4.0_f64.ln()).max(backbone_nats - shunt_gain_total);
 
@@ -1383,6 +1551,12 @@ impl BushwhackerEngine {
         }
         let n_internal_branches = branches.iter().filter(|b| b.is_internal).count();
         let max_binary_internal_branches = n.saturating_sub(3);
+        if let Some(ref mut sm) = search_meta {
+            if sm.difficulty_regime == "single_start" {
+                sm.start0_resolvability =
+                    (n_internal_branches as f64) / (max_binary_internal_branches.max(1) as f64);
+            }
+        }
         let max_polytomy_degree = polytomy_degrees
             .iter()
             .copied()
@@ -1417,6 +1591,8 @@ impl BushwhackerEngine {
             runtime_sec,
             site_weights: tree_weights,
             terminal_loads,
+            squint_meta: None,
+            search_meta,
         })
     }
 
@@ -2933,26 +3109,33 @@ impl BushwhackerEngine {
         (graduated, merges)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_nt_gtr_loads_and_backbone(
         &self,
         names: &[String],
         mat: &[i8],
         bitmasks: &[u8],
+        majority_state: &[i8],
         n: usize,
         l: usize,
         l_eff: f64,
+        ti_cost: f64,
+        tv_cost: f64,
+        tree_weights: &[f64],
     ) -> (
         Vec<f64>,
         BTreeMap<usize, Vec<usize>>,
         BTreeMap<usize, String>,
         Option<(HashMap<(usize, usize), (f64, f64)>, f64)>,
+        Option<multistart::SearchHeuristicMeta>,
+        Option<(BTreeMap<usize, Vec<usize>>, (HashMap<(usize, usize), (f64, f64)>, f64))>,
     ) {
         let mut node_labels: BTreeMap<usize, String> =
             (0..n).map(|i| (i, names[i].clone())).collect();
         let mut adj: BTreeMap<usize, Vec<usize>> = (0..n).map(|i| (i, Vec::new())).collect();
 
         if n == 1 {
-            return (vec![0.5; 1], adj, node_labels, None);
+            return (vec![0.5; 1], adj, node_labels, None, None, None);
         }
         #[cfg(not(target_arch = "wasm32"))]
         let packed_vec: Vec<PackedSeq64> = (0..n)
@@ -2974,7 +3157,7 @@ impl BushwhackerEngine {
             let ld = (d01 * 0.5).max(0.5);
             adj.get_mut(&0).unwrap().push(1);
             adj.get_mut(&1).unwrap().push(0);
-            return (vec![ld, ld], adj, node_labels, None);
+            return (vec![ld, ld], adj, node_labels, None, None, None);
         }
 
         let inv_alpha = Self::estimate_site_rate_inv_alpha(&packed_vec, bitmasks, n, l, l_eff);
@@ -3047,7 +3230,7 @@ impl BushwhackerEngine {
                 for i in 0..3 {
                     adj.get_mut(&i).unwrap().push(center);
                 }
-                return (loads, adj, node_labels, None);
+                return (loads, adj, node_labels, None, None, None);
             }
 
             let mut uw_dist: Vec<f64> = Vec::with_capacity(n * n);
@@ -3065,7 +3248,13 @@ impl BushwhackerEngine {
                 &mut node_labels,
                 &mut next_node,
             );
-            let gtr_stats = nt_gtr::refine_and_score_nt_gtr_mdl_opts(
+            let lh = multistart::leaf_hashes(n);
+            let init_splits_0 = if self.auto_starts || self.starts > 1 {
+                multistart::unrooted_split_hashes(&adj, n, &lh)
+            } else {
+                HashSet::new()
+            };
+            let (gtr_stats, mut total_kh_stops) = nt_gtr::refine_and_score_nt_gtr_mdl_ext(
                 &mut adj,
                 &mut edge_lens,
                 mat,
@@ -3074,8 +3263,437 @@ impl BushwhackerEngine {
                 l,
                 l_eff,
                 self.empirical_alpha,
+                self.window_spr,
+                self.early_stop,
+                self.fast_mode,
             );
-            return (loads, adj, node_labels, Some(gtr_stats));
+            let use_kh = self.early_stop || self.fast_mode;
+            let want_multi = self.auto_starts || self.starts > 1;
+            if !want_multi {
+                let meta = if use_kh {
+                    Some(multistart::SearchHeuristicMeta {
+                        starts_mode: "fixed".to_string(),
+                        starts_requested: 1,
+                        starts_executed: 1,
+                        seed: self.seed,
+                        early_stop: use_kh,
+                        fast_mode: self.fast_mode,
+                        initial_boot_nrf: 0.0,
+                        start0_resolvability: 0.0,
+                        difficulty_score: 0.0,
+                        difficulty_regime: "single_start".to_string(),
+                        clade_fuses_accepted: 0,
+                        kh_early_stops: total_kh_stops,
+                    })
+                } else {
+                    None
+                };
+                return (loads, adj, node_labels, Some(gtr_stats), meta, None);
+            }
+
+            // Contract Start 0 once for exact MDL baseline & start0_resolvability
+            let need_fitch_muts = self.detect_shunts && n >= 4;
+            let (mdl_0, resolved_0) = {
+                let mut tmp_labels = node_labels.clone();
+                let (adj_c, branches_c, _, _) = self.contract_unsupported_edges_mdl(
+                    adj.clone(),
+                    bitmasks,
+                    majority_state,
+                    &loads,
+                    n,
+                    l,
+                    l_eff,
+                    ti_cost,
+                    tv_cost,
+                    tree_weights,
+                    &mut tmp_labels,
+                    true,
+                    Some(&gtr_stats),
+                    need_fitch_muts,
+                );
+                let mdl = self.compute_tree_total_mdl_nats(&adj_c, &branches_c, l_eff);
+                let res_cnt = branches_c.iter().filter(|b| b.is_internal).count();
+                (mdl, res_cnt)
+            };
+            let max_bin_splits = n.saturating_sub(3).max(1) as f64;
+            let rho_res = ((resolved_0 as f64) / max_bin_splits).clamp(0.0, 1.0);
+
+            let build_nt_boot_start = |s_idx: usize|
+             -> (BTreeMap<usize, Vec<usize>>, HashMap<(usize, usize), f64>) {
+                let boot_u32 = multistart::bootstrap_site_weights(l, self.seed, s_idx);
+                let boot_w: Vec<f64> = boot_u32.iter().map(|&w| w as f64).collect();
+                let boot_wws = Self::compute_word_weight_sums(&boot_w);
+                #[cfg(not(target_arch = "wasm32"))]
+                let boot_rows: Vec<Vec<f64>> = (0..n)
+                    .into_par_iter()
+                    .map(|i| {
+                        let mut row = vec![0.0_f64; n];
+                        let pi = &packed_vec[i];
+                        for j in 0..n {
+                            if i != j {
+                                row[j] = Self::compute_pair_jc_dist_packed(
+                                    pi,
+                                    &packed_vec[j],
+                                    &boot_w,
+                                    &boot_wws,
+                                    l_eff,
+                                    inv_alpha,
+                                );
+                            }
+                        }
+                        row
+                    })
+                    .collect();
+                #[cfg(target_arch = "wasm32")]
+                let boot_rows: Vec<Vec<f64>> = (0..n)
+                    .map(|i| {
+                        let mut row = vec![0.0_f64; n];
+                        let pi = &packed_vec[i];
+                        for j in 0..n {
+                            if i != j {
+                                row[j] = Self::compute_pair_jc_dist_packed(
+                                    pi,
+                                    &packed_vec[j],
+                                    &boot_w,
+                                    &boot_wws,
+                                    l_eff,
+                                    inv_alpha,
+                                );
+                            }
+                        }
+                        row
+                    })
+                    .collect();
+                let mut boot_dist: Vec<f64> = Vec::with_capacity(n * n);
+                for row in boot_rows {
+                    boot_dist.extend_from_slice(&row);
+                }
+                let mut adj_s: BTreeMap<usize, Vec<usize>> =
+                    (0..n).map(|i| (i, Vec::new())).collect();
+                let mut labels_s: BTreeMap<usize, String> =
+                    (0..n).map(|i| (i, names[i].clone())).collect();
+                let mut next_s = n;
+                let mut lens_s: HashMap<(usize, usize), f64> = HashMap::with_capacity(2 * n);
+                nt_gtr::agglomerate_nt_bionj_from_dist(
+                    &all_ids,
+                    boot_dist,
+                    Some((&mut lens_s, l_eff)),
+                    &mut adj_s,
+                    &mut labels_s,
+                    &mut next_s,
+                );
+                (adj_s, lens_s)
+            };
+
+            let mut seen_init_hashes: HashSet<u128> = HashSet::new();
+            if let Some(idx0) = multistart::CladeIndex::from_tree(&adj, n, &lh) {
+                seen_init_hashes.insert(idx0.tree_topo_hash);
+            }
+            let n_probes = if self.auto_starts {
+                2
+            } else {
+                self.starts.saturating_sub(1).min(2)
+            };
+            let mut probe_trees: Vec<(BTreeMap<usize, Vec<usize>>, HashMap<(usize, usize), f64>)> =
+                Vec::with_capacity(n_probes);
+            let mut probe_split_sets: Vec<HashSet<u128>> = Vec::with_capacity(n_probes + 1);
+            probe_split_sets.push(init_splits_0);
+            for ps in 1..=n_probes {
+                let (pa, pl) = build_nt_boot_start(ps);
+                probe_split_sets.push(multistart::unrooted_split_hashes(&pa, n, &lh));
+                probe_trees.push((pa, pl));
+            }
+            let delta_boot = multistart::mean_pairwise_nrf(&probe_split_sets, n);
+            let (difficulty_score, difficulty_regime, k_auto) =
+                multistart::classify_difficulty_and_allocate_starts(n, delta_boot, resolved_0);
+            let k_eff = if self.auto_starts {
+                k_auto
+            } else {
+                self.starts
+            };
+            let starts_mode = if self.auto_starts { "auto" } else { "fixed" };
+            let starts_requested = if self.auto_starts { 0 } else { self.starts };
+
+            if k_eff <= 1 {
+                let meta = Some(multistart::SearchHeuristicMeta {
+                    starts_mode: starts_mode.to_string(),
+                    starts_requested,
+                    starts_executed: 1,
+                    seed: self.seed,
+                    early_stop: use_kh,
+                    fast_mode: self.fast_mode,
+                    initial_boot_nrf: delta_boot,
+                    start0_resolvability: rho_res,
+                    difficulty_score,
+                    difficulty_regime: difficulty_regime.to_string(),
+                    clade_fuses_accepted: 0,
+                    kh_early_stops: total_kh_stops,
+                });
+                return (loads, adj, node_labels, Some(gtr_stats), meta, None);
+            }
+
+            // Multi-start GTR+CAT8 search + 128-bit XOR clade-hashed tree fusing
+            let eval_ctx = nt_gtr::build_nt_gtr_eval_context(
+                &adj,
+                mat,
+                bitmasks,
+                n,
+                l,
+                self.empirical_alpha,
+            );
+            let ll0 = nt_gtr::eval_nt_gtr_tree_ll(&eval_ctx, &adj, &edge_lens);
+            let pat_wts = if use_kh {
+                nt_gtr::nt_gtr_context_weights(&eval_ctx)
+            } else {
+                Vec::new()
+            };
+            let pat_ll_0 = if use_kh {
+                nt_gtr::eval_nt_gtr_pattern_lls(&eval_ctx, &adj, &edge_lens)
+            } else {
+                Vec::new()
+            };
+            let idx0_opt = multistart::CladeIndex::from_tree(&adj, n, &lh);
+            let start0_topo = idx0_opt.as_ref().map(|x| x.tree_topo_hash);
+            let mut candidates: Vec<(
+                f64,
+                BTreeMap<usize, Vec<usize>>,
+                HashMap<(usize, usize), f64>,
+                (HashMap<(usize, usize), (f64, f64)>, f64),
+            )> = Vec::with_capacity(k_eff + 1);
+            candidates.push((ll0, adj, edge_lens, gtr_stats));
+
+            let mut probe_iter = probe_trees.into_iter();
+            let mut starts_executed = 1usize;
+            let mut s12_redundant = 0usize;
+            let n_kicks = (n / 20).clamp(1, 24);
+            for s in 1..k_eff {
+                let (mut adj_s, mut lens_s) = if let Some(pt) = probe_iter.next() {
+                    pt
+                } else {
+                    build_nt_boot_start(s)
+                };
+                if let Some(idxs) = multistart::CladeIndex::from_tree(&adj_s, n, &lh) {
+                    if !seen_init_hashes.insert(idxs.tree_topo_hash) {
+                        let mut rng = multistart::SplitMix64::new(
+                            self.seed ^ ((s as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                        );
+                        multistart::apply_random_spr_kicks(
+                            &mut adj_s,
+                            &mut lens_s,
+                            n,
+                            n_kicks,
+                            &mut rng,
+                        );
+                    }
+                }
+                let (stats_s, kh_s) = nt_gtr::refine_and_score_nt_gtr_mdl_ext(
+                    &mut adj_s,
+                    &mut lens_s,
+                    mat,
+                    bitmasks,
+                    n,
+                    l,
+                    l_eff,
+                    self.empirical_alpha,
+                    self.window_spr,
+                    self.early_stop,
+                    self.fast_mode,
+                );
+                total_kh_stops += kh_s;
+                let ll_s = nt_gtr::eval_nt_gtr_tree_ll(&eval_ctx, &adj_s, &lens_s);
+                starts_executed += 1;
+
+                if use_kh && s <= 2 && k_eff > 3 {
+                    let idxs = multistart::CladeIndex::from_tree(&adj_s, n, &lh);
+                    let same_topo = start0_topo.is_some()
+                        && idxs.as_ref().map(|x| x.tree_topo_hash) == start0_topo;
+                    let much_worse = if !same_topo && ll_s < ll0 - 1e-4 {
+                        let pat_ll_s =
+                            nt_gtr::eval_nt_gtr_pattern_lls(&eval_ctx, &adj_s, &lens_s);
+                        let kh = multistart::kh_paired_test(&pat_ll_0, &pat_ll_s, &pat_wts);
+                        let has_improving_clade = match (&idx0_opt, &idxs) {
+                            (Some(i0), Some(i_s)) => {
+                                let diffs = multistart::find_differing_shared_clades(i0, i_s, n);
+                                diffs.into_iter().take(32).any(|(tn, dn, _)| {
+                                    multistart::splice_donor_clade(
+                                        &candidates[0].1,
+                                        &candidates[0].2,
+                                        i0,
+                                        tn,
+                                        &lens_s,
+                                        i_s,
+                                        dn,
+                                        n,
+                                    )
+                                    .map(|(ca, cl)| {
+                                        nt_gtr::eval_nt_gtr_tree_ll(&eval_ctx, &ca, &cl)
+                                            > ll0 + 1e-4
+                                    })
+                                    .unwrap_or(false)
+                                })
+                            }
+                            _ => false,
+                        };
+                        kh.z_score < -1.5 && !has_improving_clade
+                    } else {
+                        false
+                    };
+                    if same_topo || much_worse {
+                        s12_redundant += 1;
+                    }
+                }
+                candidates.push((ll_s, adj_s, lens_s, stats_s));
+                if use_kh && s == 2 && k_eff > 3 && s12_redundant == 2 {
+                    total_kh_stops += 1;
+                    break;
+                }
+            }
+
+            let mut order: Vec<usize> = (0..candidates.len()).collect();
+            order.sort_by(|&a, &b| {
+                candidates[b]
+                    .0
+                    .partial_cmp(&candidates[a].0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.cmp(&b))
+            });
+            let best_idx = order[0];
+            let orig_best_ll = candidates[best_idx].0;
+            let mut fused_adj = candidates[best_idx].1.clone();
+            let mut fused_lens = candidates[best_idx].2.clone();
+            let mut fused_ll = orig_best_ll;
+            let mut clade_fuses_accepted = 0usize;
+
+            let max_per_donor = if n > 500 { 24 } else { 96 };
+            let max_total_splices = if n > 500 { 48 } else { 256 };
+            let mut total_tried = 0usize;
+            for &dk in &order[1..] {
+                if total_tried >= max_total_splices {
+                    break;
+                }
+                let donor_idx = match multistart::CladeIndex::from_tree(&candidates[dk].1, n, &lh) {
+                    Some(x) => x,
+                    None => continue,
+                };
+                let mut target_idx = match multistart::CladeIndex::from_tree(&fused_adj, n, &lh) {
+                    Some(x) => x,
+                    None => break,
+                };
+                if target_idx.tree_topo_hash == donor_idx.tree_topo_hash {
+                    continue;
+                }
+                let diffs = multistart::find_differing_shared_clades(&target_idx, &donor_idx, n);
+                let mut tried = 0usize;
+                for (tn, dn, _sz) in diffs {
+                    if tried >= max_per_donor || total_tried >= max_total_splices {
+                        break;
+                    }
+                    tried += 1;
+                    total_tried += 1;
+                    if target_idx.clade_hash.get(&tn) != donor_idx.clade_hash.get(&dn) {
+                        continue;
+                    }
+                    if let Some((cand_adj, cand_lens)) = multistart::splice_donor_clade(
+                        &fused_adj,
+                        &fused_lens,
+                        &target_idx,
+                        tn,
+                        &candidates[dk].2,
+                        &donor_idx,
+                        dn,
+                        n,
+                    ) {
+                        let cand_ll =
+                            nt_gtr::eval_nt_gtr_tree_ll(&eval_ctx, &cand_adj, &cand_lens);
+                        if cand_ll > fused_ll + 1e-4 {
+                            fused_adj = cand_adj;
+                            fused_lens = cand_lens;
+                            fused_ll = cand_ll;
+                            clade_fuses_accepted += 1;
+                            if let Some(new_tidx) =
+                                multistart::CladeIndex::from_tree(&fused_adj, n, &lh)
+                            {
+                                target_idx = new_tidx;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if clade_fuses_accepted > 0 {
+                let (polished_stats, kh_p) = nt_gtr::refine_and_score_nt_gtr_mdl_ext(
+                    &mut fused_adj,
+                    &mut fused_lens,
+                    mat,
+                    bitmasks,
+                    n,
+                    l,
+                    l_eff,
+                    self.empirical_alpha,
+                    self.window_spr,
+                    self.early_stop,
+                    self.fast_mode,
+                );
+                total_kh_stops += kh_p;
+                let polished_ll = nt_gtr::eval_nt_gtr_tree_ll(&eval_ctx, &fused_adj, &fused_lens);
+                if polished_ll >= orig_best_ll - 1e-6 {
+                    candidates.push((polished_ll, fused_adj, fused_lens, polished_stats));
+                }
+            }
+
+            // Select final winner by exact contracted tree_MDL_nats (reusing Start 0's mdl_0).
+            let mut win_idx = 0usize;
+            let mut win_mdl = mdl_0;
+            let mut win_ll = candidates[0].0;
+            for (idx, (ll, cand_adj, _, cand_stats)) in candidates.iter().enumerate().skip(1) {
+                let mut tmp_labels = node_labels.clone();
+                let (adj_c, branches_c, _, _) = self.contract_unsupported_edges_mdl(
+                    cand_adj.clone(),
+                    bitmasks,
+                    majority_state,
+                    &loads,
+                    n,
+                    l,
+                    l_eff,
+                    ti_cost,
+                    tv_cost,
+                    tree_weights,
+                    &mut tmp_labels,
+                    true,
+                    Some(cand_stats),
+                    need_fitch_muts,
+                );
+                let mdl = self.compute_tree_total_mdl_nats(&adj_c, &branches_c, l_eff);
+                if mdl < win_mdl - 1e-6 || ((mdl - win_mdl).abs() <= 1e-6 && *ll > win_ll) {
+                    win_mdl = mdl;
+                    win_ll = *ll;
+                    win_idx = idx;
+                }
+            }
+
+            let meta = Some(multistart::SearchHeuristicMeta {
+                starts_mode: starts_mode.to_string(),
+                starts_requested,
+                starts_executed,
+                seed: self.seed,
+                early_stop: use_kh,
+                fast_mode: self.fast_mode,
+                initial_boot_nrf: delta_boot,
+                start0_resolvability: rho_res,
+                difficulty_score,
+                difficulty_regime: difficulty_regime.to_string(),
+                clade_fuses_accepted,
+                kh_early_stops: total_kh_stops,
+            });
+            let fallback_start0 = if win_idx != 0 {
+                Some((candidates[0].1.clone(), candidates[0].3.clone()))
+            } else {
+                None
+            };
+            let (_, best_adj, _, best_stats) = candidates.swap_remove(win_idx);
+            return (loads, best_adj, node_labels, Some(best_stats), meta, fallback_start0);
         }
 
         // Subquadratic Voronoi-portal initial skeleton + 64-site SoA GTR+CAT8 refinement for N > 4096
@@ -3098,7 +3716,13 @@ impl BushwhackerEngine {
                 }
             }
         }
-        let gtr_stats = nt_gtr::refine_and_score_nt_gtr_mdl_opts(
+        let lh = multistart::leaf_hashes(n);
+        let init_splits_0 = if self.auto_starts || self.starts > 1 {
+            multistart::unrooted_split_hashes(&adj_sub, n, &lh)
+        } else {
+            HashSet::new()
+        };
+        let (gtr_stats, mut total_kh_stops) = nt_gtr::refine_and_score_nt_gtr_mdl_ext(
             &mut adj_sub,
             &mut edge_lens,
             mat,
@@ -3107,8 +3731,330 @@ impl BushwhackerEngine {
             l,
             l_eff,
             self.empirical_alpha,
+            self.window_spr,
+            self.early_stop,
+            self.fast_mode,
         );
-        (loads, adj_sub, labels_sub, Some(gtr_stats))
+        let use_kh = self.early_stop || self.fast_mode;
+        let want_multi = self.auto_starts || self.starts > 1;
+        if !want_multi {
+            let meta = if use_kh {
+                Some(multistart::SearchHeuristicMeta {
+                    starts_mode: "fixed".to_string(),
+                    starts_requested: 1,
+                    starts_executed: 1,
+                    seed: self.seed,
+                    early_stop: use_kh,
+                    fast_mode: self.fast_mode,
+                    initial_boot_nrf: 0.0,
+                    start0_resolvability: 0.0,
+                    difficulty_score: 0.0,
+                    difficulty_regime: "single_start".to_string(),
+                    clade_fuses_accepted: 0,
+                    kh_early_stops: total_kh_stops,
+                })
+            } else {
+                None
+            };
+            return (loads, adj_sub, labels_sub, Some(gtr_stats), meta, None);
+        }
+
+        let need_fitch_muts = self.detect_shunts && n >= 4;
+        let (mdl_0, resolved_0) = {
+            let mut tmp_labels = labels_sub.clone();
+            let (adj_c, branches_c, _, _) = self.contract_unsupported_edges_mdl(
+                adj_sub.clone(),
+                bitmasks,
+                majority_state,
+                &loads,
+                n,
+                l,
+                l_eff,
+                ti_cost,
+                tv_cost,
+                tree_weights,
+                &mut tmp_labels,
+                true,
+                Some(&gtr_stats),
+                need_fitch_muts,
+            );
+            let mdl = self.compute_tree_total_mdl_nats(&adj_c, &branches_c, l_eff);
+            let res_cnt = branches_c.iter().filter(|b| b.is_internal).count();
+            (mdl, res_cnt)
+        };
+        let max_bin_splits = n.saturating_sub(3).max(1) as f64;
+        let rho_res = ((resolved_0 as f64) / max_bin_splits).clamp(0.0, 1.0);
+
+        let build_sub_boot_start = |s_idx: usize| -> (BTreeMap<usize, Vec<usize>>, HashMap<(usize, usize), f64>) {
+            let boot_u32 = multistart::bootstrap_site_weights(l, self.seed, s_idx);
+            let boot_w: Vec<f64> = boot_u32.iter().map(|&w| w as f64).collect();
+            let (_, adj_s, _) = self.build_subquadratic_loads_and_backbone(
+                names, mat, bitmasks, &boot_w, &ones, n, l, l_eff, 1.0, 1.5, false,
+            );
+            let mut lens_s: HashMap<(usize, usize), f64> = HashMap::with_capacity(2 * n);
+            for (&u, nbs) in &adj_s {
+                for &v in nbs {
+                    if u < v {
+                        let t_init = if u < n {
+                            (loads[u] / l_eff.max(1.0)).clamp(1e-4, 1.5)
+                        } else if v < n {
+                            (loads[v] / l_eff.max(1.0)).clamp(1e-4, 1.5)
+                        } else {
+                            0.02
+                        };
+                        lens_s.insert((u, v), t_init);
+                    }
+                }
+            }
+            (adj_s, lens_s)
+        };
+
+        let n_probes = if self.auto_starts {
+            2
+        } else {
+            self.starts.saturating_sub(1).min(2)
+        };
+        let mut probe_trees = Vec::with_capacity(n_probes);
+        let mut probe_split_sets = Vec::with_capacity(n_probes + 1);
+        probe_split_sets.push(init_splits_0);
+        for ps in 1..=n_probes {
+            let (pa, pl) = build_sub_boot_start(ps);
+            probe_split_sets.push(multistart::unrooted_split_hashes(&pa, n, &lh));
+            probe_trees.push((pa, pl));
+        }
+        let delta_boot = multistart::mean_pairwise_nrf(&probe_split_sets, n);
+        let (difficulty_score, difficulty_regime, k_auto) =
+            multistart::classify_difficulty_and_allocate_starts(n, delta_boot, resolved_0);
+        let k_eff = if self.auto_starts {
+            k_auto
+        } else {
+            self.starts
+        };
+        let starts_mode = if self.auto_starts { "auto" } else { "fixed" };
+        let starts_requested = if self.auto_starts { 0 } else { self.starts };
+
+        if k_eff <= 1 {
+            let meta = Some(multistart::SearchHeuristicMeta {
+                starts_mode: starts_mode.to_string(),
+                starts_requested,
+                starts_executed: 1,
+                seed: self.seed,
+                early_stop: use_kh,
+                fast_mode: self.fast_mode,
+                initial_boot_nrf: delta_boot,
+                start0_resolvability: rho_res,
+                difficulty_score,
+                difficulty_regime: difficulty_regime.to_string(),
+                clade_fuses_accepted: 0,
+                kh_early_stops: total_kh_stops,
+            });
+            return (loads, adj_sub, labels_sub, Some(gtr_stats), meta, None);
+        }
+
+        // Multi-start + 128-bit XOR clade fusing for ultra-large N > 4096
+        let eval_ctx = nt_gtr::build_nt_gtr_eval_context(
+            &adj_sub,
+            mat,
+            bitmasks,
+            n,
+            l,
+            self.empirical_alpha,
+        );
+        let ll0 = nt_gtr::eval_nt_gtr_tree_ll(&eval_ctx, &adj_sub, &edge_lens);
+        let pat_wts = if use_kh {
+            nt_gtr::nt_gtr_context_weights(&eval_ctx)
+        } else {
+            Vec::new()
+        };
+        let pat_ll_0 = if use_kh {
+            nt_gtr::eval_nt_gtr_pattern_lls(&eval_ctx, &adj_sub, &edge_lens)
+        } else {
+            Vec::new()
+        };
+        let idx0_opt = multistart::CladeIndex::from_tree(&adj_sub, n, &lh);
+        let start0_topo = idx0_opt.as_ref().map(|x| x.tree_topo_hash);
+        let mut candidates = Vec::with_capacity(k_eff + 1);
+        candidates.push((ll0, adj_sub, edge_lens, gtr_stats));
+
+        let mut probe_iter = probe_trees.into_iter();
+        let mut starts_executed = 1usize;
+        let mut s12_redundant = 0usize;
+        for s in 1..k_eff {
+            let (mut adj_s, mut lens_s) = if let Some(pt) = probe_iter.next() {
+                pt
+            } else {
+                build_sub_boot_start(s)
+            };
+            let (stats_s, kh_s) = nt_gtr::refine_and_score_nt_gtr_mdl_ext(
+                &mut adj_s,
+                &mut lens_s,
+                mat,
+                bitmasks,
+                n,
+                l,
+                l_eff,
+                self.empirical_alpha,
+                self.window_spr,
+                self.early_stop,
+                self.fast_mode,
+            );
+            total_kh_stops += kh_s;
+            let ll_s = nt_gtr::eval_nt_gtr_tree_ll(&eval_ctx, &adj_s, &lens_s);
+            starts_executed += 1;
+
+            if use_kh && s <= 2 && k_eff > 3 {
+                let idxs = multistart::CladeIndex::from_tree(&adj_s, n, &lh);
+                let same_topo = start0_topo.is_some()
+                    && idxs.as_ref().map(|x| x.tree_topo_hash) == start0_topo;
+                let much_worse = if !same_topo && ll_s < ll0 - 1e-4 {
+                    let pat_ll_s = nt_gtr::eval_nt_gtr_pattern_lls(&eval_ctx, &adj_s, &lens_s);
+                    let kh = multistart::kh_paired_test(&pat_ll_0, &pat_ll_s, &pat_wts);
+                    kh.z_score < -1.5
+                } else {
+                    false
+                };
+                if same_topo || much_worse {
+                    s12_redundant += 1;
+                }
+            }
+            candidates.push((ll_s, adj_s, lens_s, stats_s));
+            if use_kh && s == 2 && k_eff > 3 && s12_redundant == 2 {
+                total_kh_stops += 1;
+                break;
+            }
+        }
+
+        let mut order: Vec<usize> = (0..candidates.len()).collect();
+        order.sort_by(|&a, &b| {
+            candidates[b]
+                .0
+                .partial_cmp(&candidates[a].0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cmp(&b))
+        });
+        let best_idx = order[0];
+        let orig_best_ll = candidates[best_idx].0;
+        let mut fused_adj = candidates[best_idx].1.clone();
+        let mut fused_lens = candidates[best_idx].2.clone();
+        let mut fused_ll = orig_best_ll;
+        let mut clade_fuses_accepted = 0usize;
+
+        for &dk in &order[1..] {
+            let donor_idx = match multistart::CladeIndex::from_tree(&candidates[dk].1, n, &lh) {
+                Some(x) => x,
+                None => continue,
+            };
+            let mut target_idx = match multistart::CladeIndex::from_tree(&fused_adj, n, &lh) {
+                Some(x) => x,
+                None => break,
+            };
+            if target_idx.tree_topo_hash == donor_idx.tree_topo_hash {
+                continue;
+            }
+            let diffs = multistart::find_differing_shared_clades(&target_idx, &donor_idx, n);
+            for (tn, dn, _sz) in diffs.into_iter().take(64) {
+                if target_idx.clade_hash.get(&tn) != donor_idx.clade_hash.get(&dn) {
+                    continue;
+                }
+                if let Some((cand_adj, cand_lens)) = multistart::splice_donor_clade(
+                    &fused_adj,
+                    &fused_lens,
+                    &target_idx,
+                    tn,
+                    &candidates[dk].2,
+                    &donor_idx,
+                    dn,
+                    n,
+                ) {
+                    let cand_ll = nt_gtr::eval_nt_gtr_tree_ll(&eval_ctx, &cand_adj, &cand_lens);
+                    if cand_ll > fused_ll + 1e-4 {
+                        fused_adj = cand_adj;
+                        fused_lens = cand_lens;
+                        fused_ll = cand_ll;
+                        clade_fuses_accepted += 1;
+                        if let Some(new_tidx) =
+                            multistart::CladeIndex::from_tree(&fused_adj, n, &lh)
+                        {
+                            target_idx = new_tidx;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if clade_fuses_accepted > 0 {
+            let (polished_stats, kh_p) = nt_gtr::refine_and_score_nt_gtr_mdl_ext(
+                &mut fused_adj,
+                &mut fused_lens,
+                mat,
+                bitmasks,
+                n,
+                l,
+                l_eff,
+                self.empirical_alpha,
+                self.window_spr,
+                self.early_stop,
+                self.fast_mode,
+            );
+            total_kh_stops += kh_p;
+            let polished_ll = nt_gtr::eval_nt_gtr_tree_ll(&eval_ctx, &fused_adj, &fused_lens);
+            if polished_ll >= orig_best_ll - 1e-6 {
+                candidates.push((polished_ll, fused_adj, fused_lens, polished_stats));
+            }
+        }
+
+        let mut win_idx = 0usize;
+        let mut win_mdl = mdl_0;
+        let mut win_ll = candidates[0].0;
+        for (idx, (ll, cand_adj, _, cand_stats)) in candidates.iter().enumerate().skip(1) {
+            let mut tmp_labels = labels_sub.clone();
+            let (adj_c, branches_c, _, _) = self.contract_unsupported_edges_mdl(
+                cand_adj.clone(),
+                bitmasks,
+                majority_state,
+                &loads,
+                n,
+                l,
+                l_eff,
+                ti_cost,
+                tv_cost,
+                tree_weights,
+                &mut tmp_labels,
+                true,
+                Some(cand_stats),
+                need_fitch_muts,
+            );
+            let mdl = self.compute_tree_total_mdl_nats(&adj_c, &branches_c, l_eff);
+            if mdl < win_mdl - 1e-6 || ((mdl - win_mdl).abs() <= 1e-6 && *ll > win_ll) {
+                win_mdl = mdl;
+                win_ll = *ll;
+                win_idx = idx;
+            }
+        }
+
+        let meta = Some(multistart::SearchHeuristicMeta {
+            starts_mode: starts_mode.to_string(),
+            starts_requested,
+            starts_executed,
+            seed: self.seed,
+            early_stop: use_kh,
+            fast_mode: self.fast_mode,
+            initial_boot_nrf: delta_boot,
+            start0_resolvability: rho_res,
+            difficulty_score,
+            difficulty_regime: difficulty_regime.to_string(),
+            clade_fuses_accepted,
+            kh_early_stops: total_kh_stops,
+        });
+        let fallback_start0 = if win_idx != 0 {
+            Some((candidates[0].1.clone(), candidates[0].3.clone()))
+        } else {
+            None
+        };
+        let (_, best_adj, _, best_stats) = candidates.swap_remove(win_idx);
+        (loads, best_adj, labels_sub, Some(best_stats), meta, fallback_start0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6764,7 +7710,7 @@ impl BushwhackerEngine {
                     let b1 = row[c_start + 1];
                     let b2 = row[c_start + 2];
                     if (0..=3).contains(&b0) && (0..=3).contains(&b1) && (0..=3).contains(&b2) {
-                        let aa = translate_bases(b0, b1, b2);
+                        let aa = translate_bases_code(b0, b1, b2, self.mito_tga_trp);
                         if aa != b'*' && aa != b'X' {
                             seen_aas.insert(aa);
                             if seen_aas.len() >= 2 {
@@ -6899,15 +7845,17 @@ impl BushwhackerEngine {
                             {
                                 let c_start = 3 * (s_int / 3);
                                 if c_start + 2 < l {
-                                    let aa_u = translate_bases(
+                                    let aa_u = translate_bases_code(
                                         st_u_arr[c_start],
                                         st_u_arr[c_start + 1],
                                         st_u_arr[c_start + 2],
+                                        self.mito_tga_trp,
                                     );
-                                    let aa_a = translate_bases(
+                                    let aa_a = translate_bases_code(
                                         st_anc_arr[c_start],
                                         st_anc_arr[c_start + 1],
                                         st_anc_arr[c_start + 2],
+                                        self.mito_tga_trp,
                                     );
                                     if aa_u != aa_a {
                                         branch_by_child
@@ -7028,25 +7976,29 @@ impl BushwhackerEngine {
                                     let st_v = &node_state[&v];
                                     let st_pu = &node_state[&pu];
                                     let st_pv = &node_state[&pv];
-                                    let aa_u = translate_bases(
+                                    let aa_u = translate_bases_code(
                                         st_u[c_start],
                                         st_u[c_start + 1],
                                         st_u[c_start + 2],
+                                        self.mito_tga_trp,
                                     );
-                                    let aa_v = translate_bases(
+                                    let aa_v = translate_bases_code(
                                         st_v[c_start],
                                         st_v[c_start + 1],
                                         st_v[c_start + 2],
+                                        self.mito_tga_trp,
                                     );
-                                    let aa_pu = translate_bases(
+                                    let aa_pu = translate_bases_code(
                                         st_pu[c_start],
                                         st_pu[c_start + 1],
                                         st_pu[c_start + 2],
+                                        self.mito_tga_trp,
                                     );
-                                    let aa_pv = translate_bases(
+                                    let aa_pv = translate_bases_code(
                                         st_pv[c_start],
                                         st_pv[c_start + 1],
                                         st_pv[c_start + 2],
+                                        self.mito_tga_trp,
                                     );
                                     if aa_u == aa_v && aa_u != aa_pu && aa_v != aa_pv {
                                         w_s *= 4.0;
@@ -7351,14 +8303,30 @@ impl BushwhackerEngine {
                 if is_coding {
                     let c_start = 3 * (s / 3);
                     if c_start + 2 < l {
-                        let aa_u =
-                            translate_bases(st_u[c_start], st_u[c_start + 1], st_u[c_start + 2]);
-                        let aa_pu =
-                            translate_bases(st_pu[c_start], st_pu[c_start + 1], st_pu[c_start + 2]);
-                        let aa_v =
-                            translate_bases(st_v[c_start], st_v[c_start + 1], st_v[c_start + 2]);
-                        let aa_pv =
-                            translate_bases(st_pv[c_start], st_pv[c_start + 1], st_pv[c_start + 2]);
+                        let aa_u = translate_bases_code(
+                            st_u[c_start],
+                            st_u[c_start + 1],
+                            st_u[c_start + 2],
+                            self.mito_tga_trp,
+                        );
+                        let aa_pu = translate_bases_code(
+                            st_pu[c_start],
+                            st_pu[c_start + 1],
+                            st_pu[c_start + 2],
+                            self.mito_tga_trp,
+                        );
+                        let aa_v = translate_bases_code(
+                            st_v[c_start],
+                            st_v[c_start + 1],
+                            st_v[c_start + 2],
+                            self.mito_tga_trp,
+                        );
+                        let aa_pv = translate_bases_code(
+                            st_pv[c_start],
+                            st_pv[c_start + 1],
+                            st_pv[c_start + 2],
+                            self.mito_tga_trp,
+                        );
                         if aa_u != aa_pu && aa_v != aa_pv && aa_u == aa_v {
                             codon_bonus = 19.0_f64.ln() - subst_s;
                         } else if aa_u == aa_pu && aa_v == aa_pv {
@@ -7749,7 +8717,7 @@ impl BushwhackerEngine {
         total_nats
     }
 
-    fn serialize_newick(
+    pub(crate) fn serialize_newick(
         &self,
         adj: &BTreeMap<usize, Vec<usize>>,
         names: &[String],
@@ -8178,7 +9146,7 @@ impl BushwhackerEngine {
 
         let (ti_cost, tv_cost) = self.estimate_subst_surprise(&mat, n, l);
         let (raw_dist_w, raw_tree_w, is_coding) = if self.coding_aware {
-            detect_coding_frame_and_weights(&mat, n, l)
+            detect_coding_frame_and_weights_code(&mat, n, l, self.mito_tga_trp)
         } else {
             (vec![1.0; l], vec![1.0; l], false)
         };
@@ -8387,6 +9355,8 @@ impl BushwhackerEngine {
             runtime_sec,
             site_weights: tree_weights,
             terminal_loads,
+            squint_meta: None,
+            search_meta: None,
         })
     }
 }
@@ -10009,7 +10979,9 @@ pub fn discrete_matrix_to_symbol_seqs(cm: &discrete::DiscreteCharacterMatrix) ->
 /// Induce an MDL phylogenetic graph across any supported data modality (`auto`, `nucleotide`,
 /// `protein`, `translate`, `binary`, `discrete`, `ordered`) with full CLI-flag parity
 /// (`no_mult_pen`, `empirical_alpha`, and optional `starting_newick` contraction).
-pub fn infer_any_alignment_with_options_json(
+/// Induce an MDL phylogenetic graph across any supported data modality, including SQUINT
+/// hierarchical `.hnex` archives with optional component/scale/region/taxa slicing.
+pub fn infer_any_alignment_with_squint_options_json(
     input_text: &str,
     data_mode: &str,
     coding_aware: bool,
@@ -10018,7 +10990,83 @@ pub fn infer_any_alignment_with_options_json(
     no_mult_pen: bool,
     empirical_alpha: bool,
     starting_newick: Option<&str>,
+    squint_filters: Option<&squint::SquintFilterOptions>,
 ) -> Result<String, String> {
+    if squint::is_hnex_str(input_text) {
+        let arch = squint::read_hnex_str(input_text)?;
+        let mut engine =
+            BushwhackerEngine::new(coding_aware, detect_shunts, min_shunt_sites.max(1));
+        engine.no_mult_pen = no_mult_pen;
+        engine.empirical_alpha = empirical_alpha;
+        let default_filters = squint::SquintFilterOptions::default();
+        let flt = squint_filters.unwrap_or(&default_filters);
+        let sq_inf =
+            squint::infer_squint_archive(&arch, &engine, data_mode, starting_newick, flt)?;
+
+        let mut comp_vals: Vec<serde_json::Value> = Vec::with_capacity(sq_inf.runs.len());
+        for run in &sq_inf.runs {
+            let mut cv = serde_json::to_value(&run.result).map_err(|e| e.to_string())?;
+            if let Some(cobj) = cv.as_object_mut() {
+                cobj.insert(
+                    "comp_id".to_string(),
+                    serde_json::Value::Number(serde_json::Number::from(run.comp_id)),
+                );
+                cobj.insert(
+                    "alphabet_mode".to_string(),
+                    serde_json::Value::String(run.alphabet_mode.to_string()),
+                );
+                cobj.insert(
+                    "k_states".to_string(),
+                    serde_json::Value::Number(serde_json::Number::from(run.k_states)),
+                );
+                // Provide materialized FASTA text per component so the browser Workbench can
+                // inspect residues and compress `.bwz` directly on any selected component!
+                let mut mat_fa = String::new();
+                for (nm, sq) in run.names.iter().zip(run.materialized_seqs.iter()) {
+                    mat_fa.push('>');
+                    mat_fa.push_str(nm);
+                    mat_fa.push('\n');
+                    mat_fa.push_str(sq);
+                    mat_fa.push('\n');
+                }
+                cobj.insert(
+                    "materialized_fasta".to_string(),
+                    serde_json::Value::String(mat_fa),
+                );
+            }
+            comp_vals.push(cv);
+        }
+
+        // Primary component is either the requested component or the largest component (`runs[0]` / max `n_taxa`)
+        let primary_idx = if flt.component.is_some() {
+            0
+        } else {
+            sq_inf
+                .runs
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, r)| (r.result.n_taxa, r.result.n_sites))
+                .map(|(idx, _)| idx)
+                .unwrap_or(0)
+        };
+        let mut root_val = comp_vals[primary_idx].clone();
+        if let Some(obj) = root_val.as_object_mut() {
+            if comp_vals.len() > 1 {
+                obj.insert(
+                    "components".to_string(),
+                    serde_json::Value::Array(comp_vals),
+                );
+            }
+            if !sq_inf.skipped.is_empty() {
+                obj.insert(
+                    "skipped_components".to_string(),
+                    serde_json::to_value(&sq_inf.skipped).unwrap_or(serde_json::Value::Null),
+                );
+            }
+        }
+        return serde_json::to_string(&root_val).map_err(|e| e.to_string());
+    }
+
     let mode_norm = data_mode.trim().to_ascii_lowercase();
     let mut engine = BushwhackerEngine::new(coding_aware, detect_shunts, min_shunt_sites.max(1));
     engine.no_mult_pen = no_mult_pen;
@@ -10176,6 +11224,32 @@ pub fn infer_any_alignment_with_options_json(
 }
 
 /// Induce an MDL phylogenetic graph across any supported data modality (`auto`, `nucleotide`,
+/// `protein`, `translate`, `binary`, `discrete`, `ordered`) with full CLI-flag parity
+/// (`no_mult_pen`, `empirical_alpha`, and optional `starting_newick` contraction).
+pub fn infer_any_alignment_with_options_json(
+    input_text: &str,
+    data_mode: &str,
+    coding_aware: bool,
+    detect_shunts: bool,
+    min_shunt_sites: usize,
+    no_mult_pen: bool,
+    empirical_alpha: bool,
+    starting_newick: Option<&str>,
+) -> Result<String, String> {
+    infer_any_alignment_with_squint_options_json(
+        input_text,
+        data_mode,
+        coding_aware,
+        detect_shunts,
+        min_shunt_sites,
+        no_mult_pen,
+        empirical_alpha,
+        starting_newick,
+        None,
+    )
+}
+
+/// Induce an MDL phylogenetic graph across any supported data modality (`auto`, `nucleotide`,
 /// `protein`, `translate`, `binary`, `discrete`, `ordered`) from FASTA, PHYLIP, NEXUS, CSV, or TSV
 /// text and return a JSON-serialized `BushwhackerResult` enriched with alphabet metadata.
 pub fn infer_any_alignment_json(
@@ -10205,7 +11279,16 @@ pub fn compress_any_alignment_to_bwz(
 ) -> Result<Vec<u8>, String> {
     let res: BushwhackerResult = serde_json::from_str(result_json)
         .map_err(|e| format!("Invalid BushwhackerResult JSON: {e}"))?;
-    let (names, seqs) = if looks_like_csv_or_tsv_matrix(input_text) {
+    let (names, seqs) = if squint::is_hnex_str(input_text) {
+        let want_prot = serde_json::from_str::<serde_json::Value>(result_json)
+            .ok()
+            .and_then(|v| {
+                v.get("alphabet_mode")
+                    .and_then(|s| s.as_str())
+                    .map(|m| matches!(m, "protein" | "translate"))
+            });
+        squint::materialize_hnex_for_bwz(input_text, &res.names, want_prot)?
+    } else if looks_like_csv_or_tsv_matrix(input_text) {
         let cm = discrete::parse_discrete_str(input_text)?;
         let sqs = discrete_matrix_to_symbol_seqs(&cm);
         (cm.names, sqs)
@@ -10286,6 +11369,77 @@ impl WasmBushwhacker {
         .map_err(|e| JsValue::from_str(&e))
     }
 
+    /// Induce an MDL phylogenetic graph on a SQUINT `.hnex` archive (or any alignment) with
+    /// explicit component/scale/region/taxa slicing options.
+    pub fn infer_squint_with_options(
+        &self,
+        input_text: &str,
+        data_mode: &str,
+        coding_aware: bool,
+        detect_shunts: bool,
+        min_shunt_sites: usize,
+        no_mult_pen: bool,
+        empirical_alpha: bool,
+        starting_newick: &str,
+        component_id: i32,
+        squint_scale: &str,
+        region_spec: &str,
+        taxa_csv: &str,
+    ) -> Result<String, JsValue> {
+        let start_arg = if starting_newick.trim().is_empty() {
+            None
+        } else {
+            Some(starting_newick)
+        };
+        let comp_opt = if component_id >= 0 {
+            Some(component_id as usize)
+        } else {
+            None
+        };
+        let scale_opt = if squint_scale.trim().is_empty() {
+            None
+        } else {
+            Some(
+                squint::SquintScaleMode::from_cli(squint_scale)
+                    .map_err(|e| JsValue::from_str(&e))?,
+            )
+        };
+        let region_opt = if region_spec.trim().is_empty() {
+            None
+        } else {
+            Some(region_spec.trim().to_string())
+        };
+        let taxa_opt = if taxa_csv.trim().is_empty() {
+            None
+        } else {
+            Some(
+                taxa_csv
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            )
+        };
+        let flt = squint::SquintFilterOptions {
+            component: comp_opt,
+            scale: scale_opt,
+            region: region_opt,
+            taxa: taxa_opt,
+        };
+        infer_any_alignment_with_squint_options_json(
+            input_text,
+            data_mode,
+            coding_aware,
+            detect_shunts,
+            min_shunt_sites,
+            no_mult_pen,
+            empirical_alpha,
+            start_arg,
+            Some(&flt),
+        )
+        .map_err(|e| JsValue::from_str(&e))
+    }
+
     /// Backwards-compatible entrypoint that auto-detects Nucleotide, Protein, Binary (`0/1`),
     /// or Discrete/Ordered CSV/TSV matrices.
     pub fn infer_fasta(
@@ -10360,6 +11514,90 @@ mod tests {
         let res = engine.infer(&names, &seqs).unwrap();
         assert_eq!(res.n_internal_branches, 0);
         assert!(res.polytomy_nodes >= 1);
+    }
+
+    #[test]
+    fn test_auto_starts_and_kh_early_stop_determinism() {
+        // 1. Star radiation -> data_starved, starts_executed == 1
+        let l = 300;
+        let star_names: Vec<String> = (0..10).map(|i| format!("S{i}")).collect();
+        let mut star_seqs = Vec::new();
+        for i in 0..10 {
+            let mut s = vec![b'A'; l];
+            for k in 0..4 {
+                s[i * 10 + k] = b'G';
+            }
+            star_seqs.push(String::from_utf8(s).unwrap());
+        }
+        let mut auto_eng = BushwhackerEngine::default();
+        auto_eng.auto_starts = true;
+        auto_eng.early_stop = true;
+        auto_eng.seed = 42;
+        let r_star = auto_eng.infer(&star_names, &star_seqs).unwrap();
+        let sm_star = r_star.search_meta.expect("search_meta should be populated");
+        assert_eq!(sm_star.starts_mode, "auto");
+        assert_eq!(sm_star.starts_executed, 1);
+        assert!(
+            sm_star.difficulty_regime == "data_starved" || sm_star.difficulty_regime == "easy",
+            "unexpected regime on star: {}",
+            sm_star.difficulty_regime
+        );
+
+        // 2. Unambiguous deep clean binary tree -> easy, starts_executed == 1
+        let cl_l = 400;
+        let cl_names: Vec<String> = (0..8).map(|i| format!("C{i}")).collect();
+        let mut cl_seqs: Vec<Vec<u8>> = (0..8).map(|_| vec![b'A'; cl_l]).collect();
+        // Split {0,1,2,3} vs {4,5,6,7}: 25 synapomorphies
+        for s in 0..25 {
+            for t in 0..4 {
+                cl_seqs[t][s] = b'C';
+            }
+        }
+        // Split {0,1} vs rest: 20 synapomorphies
+        for s in 25..45 {
+            for t in 0..2 {
+                cl_seqs[t][s] = b'G';
+            }
+        }
+        // Split {2,3} vs rest: 20 synapomorphies
+        for s in 45..65 {
+            for t in 2..4 {
+                cl_seqs[t][s] = b'T';
+            }
+        }
+        // Split {4,5} vs rest: 20 synapomorphies
+        for s in 65..85 {
+            for t in 4..6 {
+                cl_seqs[t][s] = b'G';
+            }
+        }
+        // Split {6,7} vs rest: 20 synapomorphies
+        for s in 85..105 {
+            for t in 6..8 {
+                cl_seqs[t][s] = b'T';
+            }
+        }
+        for i in 0..8 {
+            cl_seqs[i][120 + i] = b'C';
+        }
+        let cl_str: Vec<String> = cl_seqs
+            .into_iter()
+            .map(|v| String::from_utf8(v).unwrap())
+            .collect();
+        let r_easy = auto_eng.infer(&cl_names, &cl_str).unwrap();
+        let sm_easy = r_easy.search_meta.expect("search_meta on clean tree");
+        assert_eq!(sm_easy.difficulty_regime, "easy");
+        assert_eq!(sm_easy.starts_executed, 1);
+
+        // 3. Fast mode populates search_meta with single_start and matches clean tree topology
+        let mut fast_eng = BushwhackerEngine::default();
+        fast_eng.fast_mode = true;
+        fast_eng.early_stop = true;
+        let r_fast = fast_eng.infer(&cl_names, &cl_str).unwrap();
+        let sm_fast = r_fast.search_meta.expect("search_meta in fast mode");
+        assert!(sm_fast.fast_mode);
+        assert_eq!(sm_fast.difficulty_regime, "single_start");
+        assert_eq!(r_fast.n_internal_branches, r_easy.n_internal_branches);
     }
 
     #[test]

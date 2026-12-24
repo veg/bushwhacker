@@ -43,8 +43,29 @@ self.onmessage = async (ev) => {
         ? msg.fastaText
         : cachedFastaText;
       const startNwk = String(msg.startingNewick || '');
+      const isSquintReq = Boolean(msg.isSquint) || (
+        typeof msg.componentId === 'number' ||
+        Boolean(msg.squintScale) ||
+        Boolean(msg.regionSpec) ||
+        Boolean(msg.taxaCsv)
+      );
       let jsonStr;
-      if (typeof engine.infer_alignment_with_options === 'function') {
+      if (isSquintReq && typeof engine.infer_squint_with_options === 'function') {
+        jsonStr = engine.infer_squint_with_options(
+          inputText,
+          mode,
+          Boolean(msg.codingAware),
+          Boolean(msg.detectShunts),
+          Number(msg.minShuntSites || 4),
+          Boolean(msg.noMultPen),
+          Boolean(msg.empiricalAlpha),
+          startNwk,
+          typeof msg.componentId === 'number' ? msg.componentId : -1,
+          String(msg.squintScale || 'all'),
+          String(msg.regionSpec || ''),
+          String(msg.taxaCsv || '')
+        );
+      } else if (typeof engine.infer_alignment_with_options === 'function') {
         jsonStr = engine.infer_alignment_with_options(
           inputText,
           mode,

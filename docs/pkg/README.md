@@ -77,12 +77,13 @@ cargo build --release
 ### Usage
 
 ```text
-./target/release/bushwhacker <input.fasta|faa|phy|nex|csv|tsv> [options]
+./target/release/bushwhacker <input.fasta|faa|phy|nex|hnex|hdb|csv|tsv> [options]
 
 Supported Input Formats & Alphabets (auto-detected):
   - FASTA / FAA (.fa, .fasta, .fna, .faa; DNA, RNA, 20-state Protein, or 0/1/0-9 discrete states)
   - PHYLIP      (.phy, .phylip; strict 10-char or relaxed, sequential or interleaved)
   - NEXUS       (.nex, .nexus, .nxs; DATA or CHARACTERS blocks, sequential or interleaved)
+  - SQUINT      (.hnex Hierarchical NEXUS everywhere including WASM; .hdb SQLite3 with --features sqlite)
   - CSV / TSV   (.csv, .tsv; binary 0/1 somatic mutations, unordered K-state traits, ordered copy numbers)
 
 Options:
@@ -104,6 +105,21 @@ Options:
   --min-shunt-sites <N>        Minimum parallel mutations to evaluate a shunt (default: 2)
   --no-mult-pen                Ablation: omit Rissanen branch multiplicity penalty
   --empirical-alpha            Ablation: estimate Gamma(alpha, alpha) rate shape from Fitch steps
+  --window-spr                 Opt-in: multi-scale condensed-subtree windowed GTR+CAT8 SPR
+                                refinement for large nucleotide trees (default: off)
+  --starts <K|auto>            Multi-start search with K starting trees + 128-bit XOR
+                                clade-hashed tree fusing, or 'auto' for analytical
+                                inverted-U difficulty-aware allocation (default: 1)
+  --auto-starts                Alias for --starts auto
+  --early-stop                 Enable Kishino-Hasegawa (KH) paired site-SE early stopping
+                                across NNI, window-SPR, SPR2, and multi-start rounds
+  --fast                       Fast anti-over-optimization mode (implies --early-stop;
+                                caps NNI/window-SPR & skips secondary SPR2 cascade)
+  --seed <S>                   Deterministic PRNG seed for --starts > 1/auto (default: 0)
+  --component <ID>             SQUINT: run specific homology component ID (default: all)
+  --squint-scale <SCALE>       SQUINT: 'all' (GlobalFine + CladeLocalFine) or 'global-core'
+  --region <SPEC>              SQUINT: slice columns (START-END, SEQ:START-END, nt:SEQ:START-END)
+  --taxa <T1,T2,...>           SQUINT: restrict component sequences to comma-separated taxa
   -T, --threads <N>            Worker threads for parallel MDL induction (default: all cores)
   -h, --help                   Print help message
   -V, --version                Print version information
@@ -115,6 +131,15 @@ Wagner MDL (as `--ordered`) — pass `--discrete` to force unordered multi-state
 inference. Sequence-format 0/1 or 0..K-1 alignments route to the discrete
 engine automatically. `--decompress` accepts only `-o/--out-newick` (to extract
 the embedded tree); inference and other output flags are rejected in that mode.
+
+**Opt-in `--window-spr` (v0.2.1):** Inspired by the coarse-to-fine condensed-subtree windowing strategy of **VecME** (Bhatt et al., *Vectorised tree search for evolutionary inference of millions of sequences*, bioRxiv [`10.64898/2026.12.14.773891v1`](https://doi.org/10.64898/2026.12.14.773891v1), 2026), `--window-spr` adds an overlapping multi-scale condensed-subtree SPR pyramid (`M = 160 → 80 → 48`) for large nucleotide trees (`N > 4,096`). Unlike VecME's pairwise Balanced Minimum Evolution (BME) objective, BUSHWHACKER summarizes each condensed clade by its exact `GTR+CAT8` Felsenstein conditional likelihood vector, scores all-edge window regrafts in $O(M)$ via Chapman–Kolmogorov semigroup DFS, and retains bootstrap-free MDL polytomy contraction downstream. Kept opt-in (off by default) for full backward compatibility.
+
+**Opt-in `--starts <K>` / `--seed <S>` (v0.2.2):** Deterministic multi-start tree search with **128-bit XOR clade-hashed tree fusing** across the nucleotide (`GTR+CAT8`), protein (`LG08+CAT8`), and discrete (`--binary` / `--discrete` / `--ordered`) engines. Start `0` is the canonical deterministic tree (bit-identical to `--starts 1`); starts `1..K-1` construct diverse starting trees from `SplitMix64` `Poisson(1)` site-bootstrap-weighted distances (with random SPR perturbation kicks on topology-hash collisions) and refine on the original unperturbed alignment. Clade fusing adapts Goloboff's (1999) tree fusing and the 128-bit XOR clade hashing of Qiyun Zhu's **`bmel`** ([`qiyunzhu/bmel`](https://github.com/qiyunzhu/bmel), 2026) to BUSHWHACKER's likelihood/MDL framework, selecting the final winner across `{start_0, ..., start_{K-1}, fused}` by exact contracted `tree_MDL_nats` so $\text{MDL}(\text{starts}=K) \le \text{MDL}(\text{starts}=1)$ is strictly guaranteed and bit-identical across `-T`.
+
+**Opt-in `--starts auto` (`--auto-starts`), `--early-stop`, and `--fast` (v0.2.3):** Inspired by the inverted-U difficulty-aware adaptive search and anti-over-optimization early stopping of **RAxML-NG 2.0** (Kozlov, Togkousidis, Stamatakis et al., *Systematic Biology*, [`10.1093/sysbio/syag097`](https://doi.org/10.1093/sysbio/syag097), 2026) — implemented analytically from first principles without pre-trained Random Forests (*Pythia*) or ML bootstrap guessers (*EBG*):
+- `--starts auto` measures bootstrap topological discordance ($\delta_{\text{boot}}$ via $O(N)$ 128-bit XOR split hashes across 2 fast `Poisson(1)` probe trees) and exact Start-0 MDL resolvability ($\rho_{\text{res}} = R_0 / \max(1, N-3)$), allocating $K_{\text{eff}} = 1$ on both `"easy"` (sharp single basin) and `"data_starved"` (flat noise plateau) alignments and $K_{\text{eff}} \in \{3, 5\}$ only on `"intermediate"` multi-modal alignments with real MDL signal (reusing both probe trees directly).
+- `--early-stop` gates extra NNI, `--window-spr`, `SPR2-2`, and redundant multi-start rounds using exact **Kishino–Hasegawa (1989)** paired per-pattern site-likelihood standard errors ($z_{\text{KH}} = \Delta \ln L / \text{SE}(\Delta \ln L)$) summed deterministically in canonical tile order.
+- `--fast` implies `--early-stop`, caps initial NNI and `--window-spr` macro-rounds, tightens `SPR2-1` weak-edge screening, and skips the secondary `SPR2-2` cascade (with zero probe-tree overhead when `--starts 1`). All three flags preserve 100% backward compatibility when omitted and bit-exact determinism across `-T`.
 
 ### Example: Mammalian *Prestin* (`data/specimens/prestin.fasta`, 116 Mammals, 2,235 bp)
 
