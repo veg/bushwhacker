@@ -53,9 +53,15 @@ fn print_usage(prog: &str) {
            --empirical-alpha            Ablation: estimate Gamma(alpha, alpha) rate shape from Fitch steps\n  \
            --window-spr                 Opt-in: multi-scale condensed-subtree windowed GTR+CAT8 SPR\n  \
                                          refinement for large nucleotide trees (default: off)\n  \
-           --starts <K>                 Multi-start search with K starting trees + 128-bit XOR\n  \
-                                         clade-hashed tree fusing (default: 1)\n  \
-           --seed <S>                   Deterministic PRNG seed for --starts > 1 (default: 0)\n  \
+           --starts <K|auto>            Multi-start search with K starting trees + 128-bit XOR\n  \
+                                         clade-hashed tree fusing, or 'auto' for analytical\n  \
+                                         inverted-U difficulty-aware allocation (default: 1)\n  \
+           --auto-starts                Alias for --starts auto\n  \
+           --early-stop                 Enable Kishino-Hasegawa (KH) paired site-SE early stopping\n  \
+                                         across NNI, window-SPR, SPR2, and multi-start rounds\n  \
+           --fast                       Fast anti-over-optimization mode (implies --early-stop;\n  \
+                                         caps NNI/window-SPR & skips secondary SPR2 cascade)\n  \
+           --seed <S>                   Deterministic PRNG seed for --starts > 1/auto (default: 0)\n  \
            --component <ID>             SQUINT: run specific homology component ID (default: all)\n  \
            --squint-scale <SCALE>       SQUINT: 'all' (GlobalFine + CladeLocalFine) or 'global-core'\n  \
            --region <SPEC>              SQUINT: slice columns (START-END, SEQ:START-END, nt:SEQ:START-END)\n  \
@@ -335,7 +341,18 @@ fn serialize_json(
         .collect();
 
     let mut extra_tail = String::new();
-    if starts > 1 {
+    if let Some(ref sm) = res.search_meta {
+        if sm.starts_mode == "auto" || sm.starts_requested > 1 {
+            extra_tail.push_str(&format!(
+                ",\n  \"starts\": {},\n  \"seed\": {}",
+                sm.starts_executed, sm.seed
+            ));
+        }
+        if let Ok(sm_json) = serde_json::to_string_pretty(sm) {
+            let indented = sm_json.replace('\n', "\n  ");
+            extra_tail.push_str(&format!(",\n  \"search_meta\": {indented}"));
+        }
+    } else if starts > 1 {
         extra_tail.push_str(&format!(",\n  \"starts\": {starts},\n  \"seed\": {seed}"));
     }
     if let Some(ref sm) = res.squint_meta {
@@ -425,7 +442,10 @@ fn main() {
     let mut empirical_alpha = false;
     let mut window_spr = false;
     let mut starts: usize = 1;
+    let mut auto_starts = false;
     let mut starts_set = false;
+    let mut early_stop = false;
+    let mut fast_mode = false;
     let mut seed: u64 = 0;
     let mut seed_set = false;
     let mut num_threads: Option<usize> = None;
@@ -590,15 +610,34 @@ fn main() {
                     eprintln!("Error: missing argument for --starts");
                     process::exit(1);
                 }
-                starts = args[i].parse().unwrap_or_else(|_| {
-                    eprintln!("Error: invalid integer for --starts: {}", args[i]);
-                    process::exit(1);
-                });
-                if starts == 0 {
-                    eprintln!("Error: --starts must be >= 1");
-                    process::exit(1);
+                if args[i].eq_ignore_ascii_case("auto") {
+                    auto_starts = true;
+                } else {
+                    starts = args[i].parse().unwrap_or_else(|_| {
+                        eprintln!(
+                            "Error: invalid integer or 'auto' for --starts: {}",
+                            args[i]
+                        );
+                        process::exit(1);
+                    });
+                    if starts == 0 {
+                        eprintln!("Error: --starts must be >= 1 or 'auto'");
+                        process::exit(1);
+                    }
+                    auto_starts = false;
                 }
                 starts_set = true;
+            }
+            "--auto-starts" => {
+                auto_starts = true;
+                starts_set = true;
+            }
+            "--early-stop" => {
+                early_stop = true;
+            }
+            "--fast" => {
+                fast_mode = true;
+                early_stop = true;
             }
             "--seed" => {
                 i += 1;
@@ -669,6 +708,8 @@ fn main() {
             ("--empirical-alpha", empirical_alpha),
             ("--window-spr", window_spr),
             ("--starts", starts_set),
+            ("--early-stop", early_stop),
+            ("--fast", fast_mode),
             ("--seed", seed_set),
             ("--component", squint_filters.component.is_some()),
             ("--squint-scale", squint_filters.scale.is_some()),
@@ -747,7 +788,10 @@ fn main() {
     engine.empirical_alpha = empirical_alpha;
     engine.window_spr = window_spr;
     engine.starts = starts;
+    engine.auto_starts = auto_starts;
     engine.seed = seed;
+    engine.early_stop = early_stop;
+    engine.fast_mode = fast_mode;
 
     // The contract-tree input is shared by every inference path below; read it
     // once instead of duplicating the load in each branch.

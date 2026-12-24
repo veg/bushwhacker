@@ -1789,6 +1789,7 @@ fn build_unresolved_star_result(
         site_weights: vec![1.0; n_sites],
         terminal_loads: vec![0.0; n],
         squint_meta: None,
+        search_meta: None,
     }
 }
 
@@ -1897,7 +1898,10 @@ pub fn infer_squint_archive(
         mito_tga_trp: arch.mito_tga_trp,
         window_spr: base_engine.window_spr,
         starts: base_engine.starts,
+        auto_starts: base_engine.auto_starts,
         seed: base_engine.seed,
+        early_stop: base_engine.early_stop,
+        fast_mode: base_engine.fast_mode,
     };
     let _ = &mut engine;
 

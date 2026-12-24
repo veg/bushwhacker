@@ -1250,6 +1250,40 @@ pub fn refine_and_score_nt_gtr_mdl_full(
     empirical_alpha: bool,
     window_spr: bool,
 ) -> (HashMap<(usize, usize), (f64, f64)>, f64) {
+    refine_and_score_nt_gtr_mdl_ext(
+        adj,
+        edge_lens,
+        mat,
+        bitmasks,
+        n,
+        l,
+        l_eff,
+        empirical_alpha,
+        window_spr,
+        false,
+        false,
+    )
+    .0
+}
+
+/// Extended `GTR+CAT8` refinement returning `((edge_stats, emp_rate_scale), kh_early_stops)`.
+/// When `early_stop` or `fast_mode` is set, applies Kishino–Hasegawa (1989) paired site-SE
+/// anti-over-optimization early stopping across NNI, `--window-spr`, and SPR2 cascades.
+#[allow(clippy::too_many_arguments)]
+pub fn refine_and_score_nt_gtr_mdl_ext(
+    adj: &mut BTreeMap<usize, Vec<usize>>,
+    edge_lens: &mut HashMap<(usize, usize), f64>,
+    mat: &[i8],
+    bitmasks: &[u8],
+    n: usize,
+    l: usize,
+    l_eff: f64,
+    empirical_alpha: bool,
+    window_spr: bool,
+    early_stop: bool,
+    fast_mode: bool,
+) -> ((HashMap<(usize, usize), (f64, f64)>, f64), usize) {
+    let use_kh = early_stop || fast_mode;
     let gtr = estimate_empirical_gtr_eigensystem(mat, n, l);
     let min_bl = (0.20 / l_eff.max(1.0)).clamp(1e-6, 1e-3);
     if n < 4 || l == 0 {
@@ -1257,7 +1291,7 @@ pub fn refine_and_score_nt_gtr_mdl_full(
             .iter()
             .map(|(&k, &t)| (k, ((t * l_eff * 2.0).max(0.0), t.max(min_bl))))
             .collect();
-        return (map, gtr.emp_rate_scale);
+        return ((map, gtr.emp_rate_scale), 0);
     }
 
     for (&u, nbs) in adj.iter() {
@@ -1389,7 +1423,7 @@ pub fn refine_and_score_nt_gtr_mdl_full(
                 }
             }
         }
-        return (out, gtr.emp_rate_scale);
+        return ((out, gtr.emp_rate_scale), 0);
     }
 
     let mut sum_steps = 0.0_f64;
@@ -2508,8 +2542,16 @@ pub fn refine_and_score_nt_gtr_mdl_full(
     let mut prev_sup: HashMap<(usize, usize), f64> = HashMap::new();
     let mut touched: HashSet<usize> = HashSet::new();
     let mut last_int_stats: HashMap<(usize, usize), (f64, f64)> = HashMap::new();
+    let mut kh_stops = 0usize;
+    let pat_wts: Vec<f64> = if use_kh {
+        nt_tiles_pattern_weights(&tiles)
+    } else {
+        Vec::new()
+    };
+    let mut prev_pat_ll: Vec<f64> = Vec::new();
+    let max_init_nni = if fast_mode { 2 } else { 3 };
 
-    for r in 0..3 {
+    for r in 0..max_init_nni {
         let (nsw, st, lk) = run_nni_pass(adj, edge_lens, &prev_sup, &touched, true);
         prev_sup = st.iter().map(|(&k, &(dll, _))| (k, dll)).collect();
         last_int_stats = st;
@@ -2517,9 +2559,29 @@ pub fn refine_and_score_nt_gtr_mdl_full(
         if nsw == 0 && r >= 1 {
             break;
         }
+        if use_kh && r >= 1 {
+            let cur_pat_ll = nt_eval_tiles_pattern_lls(&tiles, &gtr, &cat_rates, adj, edge_lens, n);
+            if !prev_pat_ll.is_empty()
+                && crate::multistart::should_kh_early_stop(
+                    &prev_pat_ll,
+                    &cur_pat_ll,
+                    &pat_wts,
+                    l_eff,
+                    fast_mode,
+                )
+            {
+                kh_stops += 1;
+                prev_pat_ll = cur_pat_ll;
+                break;
+            }
+            prev_pat_ll = cur_pat_ll;
+        }
     }
 
     let _ = run_leaf_len_pass(adj, edge_lens);
+    if use_kh {
+        prev_pat_ll = nt_eval_tiles_pattern_lls(&tiles, &gtr, &cat_rates, adj, edge_lens, n);
+    }
 
     if window_spr && n >= 64 {
         // Opt-in (--window-spr) coarse-to-fine overlapping condensed-subtree windowed GTR+CAT8 SPR:
@@ -2534,7 +2596,10 @@ pub fn refine_and_score_nt_gtr_mdl_full(
             (48, false, 0.75),
             (48, true, 0.75),
         ];
-        for (macro_round, &(win_m, shifted, min_g)) in scale_schedule.iter().enumerate() {
+        let max_macro = if fast_mode { 3 } else { scale_schedule.len() };
+        for (macro_round, &(win_m, shifted, min_g)) in
+            scale_schedule.iter().take(max_macro).enumerate()
+        {
             let (centroid, p_ref, sz_ref) = nt_find_centroid_and_sizes(adj, n);
             let mut round_moves = 0usize;
 
@@ -2570,19 +2635,40 @@ pub fn refine_and_score_nt_gtr_mdl_full(
                     }
                 }
             }
+            if use_kh && macro_round >= 1 {
+                let cur_pat_ll =
+                    nt_eval_tiles_pattern_lls(&tiles, &gtr, &cat_rates, adj, edge_lens, n);
+                if crate::multistart::should_kh_early_stop(
+                    &prev_pat_ll,
+                    &cur_pat_ll,
+                    &pat_wts,
+                    l_eff,
+                    fast_mode,
+                ) {
+                    kh_stops += 1;
+                    prev_pat_ll = cur_pat_ll;
+                    break;
+                }
+                prev_pat_ll = cur_pat_ll;
+            }
             if round_moves < (n / 500).max(5) && macro_round >= 2 {
                 break;
             }
         }
         let _ = run_leaf_len_pass(adj, edge_lens);
+        if use_kh {
+            prev_pat_ll = nt_eval_tiles_pattern_lls(&tiles, &gtr, &cat_rates, adj, edge_lens, n);
+        }
     }
     let mut last_clean = false;
-    let (n_spr1, lk_spr1) = run_spr2_pass(adj, edge_lens, &prev_sup, 35.0);
+    let spr1_sup = if fast_mode { 28.0 } else { 35.0 };
+    let (n_spr1, lk_spr1) = run_spr2_pass(adj, edge_lens, &prev_sup, spr1_sup);
     if n_spr1 > 0 {
         last_clean = false;
         prev_sup.clear();
         touched = lk_spr1;
-        for _ in 0..3 {
+        let max_nni_spr1 = if fast_mode { 2 } else { 3 };
+        for _ in 0..max_nni_spr1 {
             let (nsw, st, lk) = run_nni_pass(adj, edge_lens, &prev_sup, &touched, true);
             prev_sup = st.iter().map(|(&k, &(dll, _))| (k, dll)).collect();
             last_int_stats = st;
@@ -2592,19 +2678,37 @@ pub fn refine_and_score_nt_gtr_mdl_full(
                 break;
             }
         }
-        let (n_spr2, lk_spr2) = run_spr2_pass(adj, edge_lens, &prev_sup, 25.0);
-        if n_spr2 > 0 {
-            last_clean = false;
-            prev_sup.clear();
-            touched = lk_spr2;
-            for _ in 0..2 {
-                let (nsw, st, lk) = run_nni_pass(adj, edge_lens, &prev_sup, &touched, true);
-                prev_sup = st.iter().map(|(&k, &(dll, _))| (k, dll)).collect();
-                last_int_stats = st;
-                touched = lk;
-                if nsw == 0 {
-                    last_clean = true;
-                    break;
+        let mut run_spr2 = true;
+        if use_kh {
+            let cur_pat_ll = nt_eval_tiles_pattern_lls(&tiles, &gtr, &cat_rates, adj, edge_lens, n);
+            if crate::multistart::should_kh_early_stop(
+                &prev_pat_ll,
+                &cur_pat_ll,
+                &pat_wts,
+                l_eff,
+                fast_mode,
+            ) {
+                kh_stops += 1;
+                run_spr2 = false;
+            }
+        }
+        if run_spr2 {
+            let spr2_sup = if fast_mode { 18.0 } else { 25.0 };
+            let (n_spr2, lk_spr2) = run_spr2_pass(adj, edge_lens, &prev_sup, spr2_sup);
+            if n_spr2 > 0 {
+                last_clean = false;
+                prev_sup.clear();
+                touched = lk_spr2;
+                let max_nni_spr2 = if fast_mode { 1 } else { 2 };
+                for _ in 0..max_nni_spr2 {
+                    let (nsw, st, lk) = run_nni_pass(adj, edge_lens, &prev_sup, &touched, true);
+                    prev_sup = st.iter().map(|(&k, &(dll, _))| (k, dll)).collect();
+                    last_int_stats = st;
+                    touched = lk;
+                    if nsw == 0 {
+                        last_clean = true;
+                        break;
+                    }
                 }
             }
         }
@@ -2618,7 +2722,7 @@ pub fn refine_and_score_nt_gtr_mdl_full(
     for (k, v) in leaf_stats {
         last_int_stats.insert(k, v);
     }
-    (last_int_stats, gtr.emp_rate_scale)
+    ((last_int_stats, gtr.emp_rate_scale), kh_stops)
 }
 
 /// Reusable GTR+CAT8 likelihood evaluation context built once from a reference tree
@@ -2910,6 +3014,121 @@ pub fn build_nt_gtr_eval_context(
         tiles,
         n,
     }
+}
+
+fn nt_tiles_pattern_weights(tiles: &[NtGtrTile]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(tiles.len() * NT_TILE);
+    for tile in tiles {
+        for s in 0..NT_TILE {
+            out.push(tile.weights[s] as f64);
+        }
+    }
+    out
+}
+
+fn nt_eval_tiles_pattern_lls(
+    tiles: &[NtGtrTile],
+    gtr: &GtrEigen4,
+    cat_rates: &[f32; NT_N_CATS],
+    adj: &BTreeMap<usize, Vec<usize>>,
+    edge_lens: &HashMap<(usize, usize), f64>,
+    n: usize,
+) -> Vec<f64> {
+    if tiles.is_empty() || n < 4 {
+        return Vec::new();
+    }
+    let root = match adj
+        .iter()
+        .find(|(&u, nbs)| u >= n && nbs.len() == 3)
+        .map(|(&u, _)| u)
+    {
+        Some(r) => r,
+        None => return vec![f64::NEG_INFINITY; tiles.len() * NT_TILE],
+    };
+    let nbs_r = &adj[&root];
+    let (c0, c1, c2) = (nbs_r[0], nbs_r[1], nbs_r[2]);
+    let (n_slots, undir_lens, _, dir_slot, up_leaf, up_int, _down_int) =
+        nt_compile_tree_ops(adj, edge_lens, n);
+    let (Some(&s0), Some(&s1), Some(&s2)) = (
+        dir_slot.get(&(c0, root)),
+        dir_slot.get(&(c1, root)),
+        dir_slot.get(&(c2, root)),
+    ) else {
+        return vec![f64::NEG_INFINITY; tiles.len() * NT_TILE];
+    };
+
+    let mut p_iupac: Vec<Vec<[[f32; 16]; 4]>> = Vec::with_capacity(NT_N_CATS);
+    let mut p_int: Vec<Vec<[[f32; 4]; 4]>> = Vec::with_capacity(NT_N_CATS);
+    for &rc in cat_rates {
+        let mut pi_c = Vec::with_capacity(undir_lens.len());
+        let mut pn_c = Vec::with_capacity(undir_lens.len());
+        for &t in &undir_lens {
+            let tau = rc * t;
+            pi_c.push(gtr.trans_mat_iupac16(tau));
+            pn_c.push(gtr.trans_mat4(tau));
+        }
+        p_iupac.push(pi_c);
+        p_int.push(pn_c);
+    }
+
+    let pi = [gtr.pi[0], gtr.pi[1], gtr.pi[2], gtr.pi[3]];
+    let empty_down: [NtMsgIntOp; 0] = [];
+    let eval_tile = |tile: &NtGtrTile| -> [f64; NT_TILE] {
+        let mut out = [0.0_f64; NT_TILE];
+        let mut msg_buf = vec![[[0.0_f32; NT_TILE]; 4]; n_slots];
+        let mut lsc_buf = vec![[0.0_f32; NT_TILE]; n_slots];
+        nt_populate_tile_messages(
+            tile,
+            &p_iupac[tile.cat],
+            &p_int[tile.cat],
+            &up_leaf,
+            &up_int,
+            &empty_down,
+            &mut msg_buf,
+            &mut lsc_buf,
+        );
+        let m0 = &msg_buf[s0];
+        let m1 = &msg_buf[s1];
+        let m2 = &msg_buf[s2];
+        let l0 = &lsc_buf[s0];
+        let l1 = &lsc_buf[s1];
+        let l2 = &lsc_buf[s2];
+        let wts = &tile.weights;
+        for s in 0..NT_TILE {
+            if wts[s] == 0.0 {
+                continue;
+            }
+            let ps = pi[0] * (m0[0][s] as f64) * (m1[0][s] as f64) * (m2[0][s] as f64)
+                + pi[1] * (m0[1][s] as f64) * (m1[1][s] as f64) * (m2[1][s] as f64)
+                + pi[2] * (m0[2][s] as f64) * (m1[2][s] as f64) * (m2[2][s] as f64)
+                + pi[3] * (m0[3][s] as f64) * (m1[3][s] as f64) * (m2[3][s] as f64);
+            out[s] = (l0[s] + l1[s] + l2[s]) as f64 + ps.max(1e-300).ln();
+        }
+        out
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let blocks: Vec<[f64; NT_TILE]> = tiles.par_iter().map(eval_tile).collect();
+    #[cfg(target_arch = "wasm32")]
+    let blocks: Vec<[f64; NT_TILE]> = tiles.iter().map(eval_tile).collect();
+
+    let mut flat = Vec::with_capacity(blocks.len() * NT_TILE);
+    for b in blocks {
+        flat.extend_from_slice(&b);
+    }
+    flat
+}
+
+pub fn nt_gtr_context_weights(ctx: &NtGtrEvalContext) -> Vec<f64> {
+    nt_tiles_pattern_weights(&ctx.tiles)
+}
+
+pub fn eval_nt_gtr_pattern_lls(
+    ctx: &NtGtrEvalContext,
+    adj: &BTreeMap<usize, Vec<usize>>,
+    edge_lens: &HashMap<(usize, usize), f64>,
+) -> Vec<f64> {
+    nt_eval_tiles_pattern_lls(&ctx.tiles, &ctx.gtr, &ctx.cat_rates, adj, edge_lens, ctx.n)
 }
 
 /// Evaluate exact full-tree GTR+CAT8 log-likelihood in a single bottom-up pass.

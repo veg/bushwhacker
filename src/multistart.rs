@@ -10,7 +10,35 @@
 //!    refined starting trees can be fused under BUSHWHACKER's exact likelihood/MDL objective
 //!    with a strict monotonicity guarantee (`MDL_fused <= min_k MDL_k`).
 
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Structured telemetry for analytical difficulty-aware multi-start allocation (`--starts auto`),
+/// 128-bit XOR clade fusing, and KH paired site-SE early stopping (`--early-stop` / `--fast`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SearchHeuristicMeta {
+    pub starts_mode: String,
+    pub starts_requested: usize,
+    pub starts_executed: usize,
+    pub seed: u64,
+    pub early_stop: bool,
+    pub fast_mode: bool,
+    pub initial_boot_nrf: f64,
+    pub start0_resolvability: f64,
+    pub difficulty_score: f64,
+    pub difficulty_regime: String,
+    pub clade_fuses_accepted: usize,
+    pub kh_early_stops: usize,
+}
+
+/// Paired Kishino–Hasegawa (1989) site-likelihood difference statistic.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KhTestResult {
+    pub delta_ll: f64,
+    pub se: f64,
+    pub z_score: f64,
+    pub n_sites_eff: f64,
+}
 
 /// Deterministic SplitMix64 PRNG (Vigna 2015).
 #[derive(Clone, Debug)]
@@ -548,6 +576,208 @@ pub fn apply_random_spr_kicks(
     applied
 }
 
+/// Extract canonical 128-bit XOR unrooted split hashes for any connected tree
+/// (binary or multifurcating) on leaves `0..n` by rooting at leaf `0`.
+/// Includes every non-trivial split (`2 <= clade_size <= n - 2`).
+pub fn unrooted_split_hashes(
+    adj: &BTreeMap<usize, Vec<usize>>,
+    n: usize,
+    l_hashes: &[u128],
+) -> HashSet<u128> {
+    let mut splits = HashSet::new();
+    if n < 4 || l_hashes.len() < n {
+        return splits;
+    }
+    let root_internal = match adj.get(&0).and_then(|v| v.first().copied()) {
+        Some(r) if r >= n => r,
+        _ => return splits,
+    };
+
+    let mut parent: HashMap<usize, usize> = HashMap::with_capacity(adj.len());
+    let mut order: Vec<usize> = Vec::with_capacity(adj.len());
+    parent.insert(root_internal, 0);
+    order.push(root_internal);
+
+    let mut head = 0usize;
+    while head < order.len() {
+        let u = order[head];
+        head += 1;
+        if u < n {
+            continue;
+        }
+        let p = parent[&u];
+        if let Some(nbs) = adj.get(&u) {
+            for &nb in nbs {
+                if nb != p && !parent.contains_key(&nb) {
+                    parent.insert(nb, u);
+                    order.push(nb);
+                }
+            }
+        }
+    }
+
+    let mut chash: HashMap<usize, u128> = HashMap::with_capacity(order.len());
+    let mut csize: HashMap<usize, usize> = HashMap::with_capacity(order.len());
+    for &u in order.iter().rev() {
+        if u < n {
+            chash.insert(u, l_hashes[u]);
+            csize.insert(u, 1);
+        } else {
+            let p = parent[&u];
+            let mut h = 0u128;
+            let mut sz = 0usize;
+            if let Some(nbs) = adj.get(&u) {
+                for &nb in nbs {
+                    if nb != p {
+                        if let Some(&nh) = chash.get(&nb) {
+                            h ^= nh;
+                        }
+                        if let Some(&ns) = csize.get(&nb) {
+                            sz += ns;
+                        }
+                    }
+                }
+            }
+            chash.insert(u, h);
+            csize.insert(u, sz);
+            if sz >= 2 && sz <= n.saturating_sub(2) {
+                splits.insert(h);
+            }
+        }
+    }
+    splits
+}
+
+/// Normalized Robinson–Foulds distance in `[0, 1]` between two unrooted split hash sets.
+pub fn tree_nrf_from_hashes(a: &HashSet<u128>, b: &HashSet<u128>, n: usize) -> f64 {
+    let max_splits = n.saturating_sub(3);
+    if max_splits == 0 {
+        return 0.0;
+    }
+    let sym_diff = a.difference(b).count() + b.difference(a).count();
+    let denom = (a.len() + b.len()).max(1).min(2 * max_splits);
+    (sym_diff as f64 / denom as f64).clamp(0.0, 1.0)
+}
+
+/// Mean pairwise normalized Robinson–Foulds distance across a slice of split hash sets.
+pub fn mean_pairwise_nrf(sets: &[HashSet<u128>], n: usize) -> f64 {
+    if sets.len() < 2 {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    let mut cnt = 0usize;
+    for i in 0..sets.len() {
+        for j in (i + 1)..sets.len() {
+            sum += tree_nrf_from_hashes(&sets[i], &sets[j], n);
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        0.0
+    } else {
+        sum / (cnt as f64)
+    }
+}
+
+/// Analytical inverted-U difficulty predictor & adaptive multi-start allocator.
+/// Returns `(difficulty_score, difficulty_regime, k_auto)`.
+pub fn classify_difficulty_and_allocate_starts(
+    n: usize,
+    delta_boot: f64,
+    resolved_0: usize,
+) -> (f64, &'static str, usize) {
+    let max_splits = n.saturating_sub(3).max(1) as f64;
+    let rho_res = ((resolved_0 as f64) / max_splits).clamp(0.0, 1.0);
+    let d_boot = delta_boot.clamp(0.0, 1.0);
+    let difficulty = (0.65 * d_boot + 0.35 * (1.0 - rho_res)).clamp(0.0, 1.0);
+
+    if n < 6 || d_boot < 0.025 {
+        return (difficulty, "easy", 1);
+    }
+    if n <= 12 && resolved_0 >= n.saturating_sub(3) && d_boot <= 0.15 {
+        return (difficulty, "easy", 1);
+    }
+    if resolved_0 < 2 || rho_res < 0.08 || (rho_res < 0.15 && d_boot > 0.65) {
+        return (difficulty, "data_starved", 1);
+    }
+    let k_auto = if n <= 600 && d_boot >= 0.12 && rho_res >= 0.18 {
+        5
+    } else {
+        3
+    };
+    (difficulty, "intermediate", k_auto)
+}
+
+/// Paired Kishino–Hasegawa (1989) test over weighted site/pattern log-likelihood vectors.
+pub fn kh_paired_test(prev_ll: &[f64], cur_ll: &[f64], weights: &[f64]) -> KhTestResult {
+    let len = prev_ll.len().min(cur_ll.len()).min(weights.len());
+    let mut l_act = 0.0_f64;
+    let mut delta_ll = 0.0_f64;
+    for i in 0..len {
+        let w = weights[i];
+        if w > 0.0 && prev_ll[i].is_finite() && cur_ll[i].is_finite() {
+            l_act += w;
+            delta_ll += w * (cur_ll[i] - prev_ll[i]);
+        }
+    }
+    if l_act <= 1.5 {
+        return KhTestResult {
+            delta_ll,
+            se: 0.0,
+            z_score: if delta_ll > 1e-6 {
+                f64::INFINITY
+            } else if delta_ll < -1e-6 {
+                f64::NEG_INFINITY
+            } else {
+                0.0
+            },
+            n_sites_eff: l_act,
+        };
+    }
+    let mean_d = delta_ll / l_act;
+    let mut ss = 0.0_f64;
+    for i in 0..len {
+        let w = weights[i];
+        if w > 0.0 && prev_ll[i].is_finite() && cur_ll[i].is_finite() {
+            let d = (cur_ll[i] - prev_ll[i]) - mean_d;
+            ss += w * d * d;
+        }
+    }
+    let se = ((l_act / (l_act - 1.0)) * ss).max(0.0).sqrt();
+    let z_score = if se <= 1e-12 {
+        if delta_ll > 1e-6 {
+            f64::INFINITY
+        } else if delta_ll < -1e-6 {
+            f64::NEG_INFINITY
+        } else {
+            0.0
+        }
+    } else {
+        delta_ll / se
+    };
+    KhTestResult {
+        delta_ll,
+        se,
+        z_score,
+        n_sites_eff: l_act,
+    }
+}
+
+/// Returns `true` when paired KH site-wise SE indicates successive tree improvements
+/// are statistically indistinguishable from sampling noise.
+pub fn should_kh_early_stop(
+    prev_ll: &[f64],
+    cur_ll: &[f64],
+    weights: &[f64],
+    l_eff: f64,
+    fast_mode: bool,
+) -> bool {
+    let kh = kh_paired_test(prev_ll, cur_ll, weights);
+    let z_thresh = if fast_mode { 2.00 } else { 1.00 };
+    let pen_mult = if fast_mode { 1.5 } else { 0.5 };
+    kh.delta_ll <= 1e-4 || (kh.z_score < z_thresh && kh.delta_ll < pen_mult * l_eff.max(2.0).ln())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,5 +903,112 @@ mod tests {
         assert_ne!(w1, w3);
         let sum: u32 = w1.iter().sum();
         assert!(sum > 300 && sum < 700, "Poisson(1) sum should be near 500, got {sum}");
+    }
+
+    #[test]
+    fn test_unrooted_split_hashes_and_nrf() {
+        let n = 10;
+        let lh = leaf_hashes(n);
+        let (adj1, _) = make_caterpillar(n);
+        let s1 = unrooted_split_hashes(&adj1, n, &lh);
+        assert_eq!(s1.len(), n - 3);
+        assert!((tree_nrf_from_hashes(&s1, &s1, n) - 0.0).abs() < 1e-12);
+
+        // Swap leaves 5 and 7 to alter splits
+        let mut adj2 = adj1.clone();
+        let p5 = adj2[&5][0];
+        let p7 = adj2[&7][0];
+        for nb in adj2.get_mut(&p5).unwrap().iter_mut() {
+            if *nb == 5 {
+                *nb = 7;
+            }
+        }
+        for nb in adj2.get_mut(&p7).unwrap().iter_mut() {
+            if *nb == 7 {
+                *nb = 5;
+            }
+        }
+        adj2.insert(5, vec![p7]);
+        adj2.insert(7, vec![p5]);
+        let s2 = unrooted_split_hashes(&adj2, n, &lh);
+        let nrf = tree_nrf_from_hashes(&s1, &s2, n);
+        assert!(nrf > 0.0 && nrf <= 1.0, "expected positive nRF, got {nrf}");
+        let mean = mean_pairwise_nrf(&[s1.clone(), s2.clone(), s1], n);
+        assert!((mean - (2.0 * nrf / 3.0)).abs() < 1e-12);
+
+        // Also check multifurcating star tree has 0 internal splits
+        let mut star: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        star.insert(n, (0..n).collect());
+        for i in 0..n {
+            star.insert(i, vec![n]);
+        }
+        let s_star = unrooted_split_hashes(&star, n, &lh);
+        assert!(s_star.is_empty());
+    }
+
+    #[test]
+    fn test_difficulty_inverted_u_allocation() {
+        // Tiny tree -> easy (1)
+        let (_d, reg, k) = classify_difficulty_and_allocate_starts(5, 0.4, 2);
+        assert_eq!(reg, "easy");
+        assert_eq!(k, 1);
+
+        // Unambiguous deep signal (low bootstrap discordance) -> easy (1)
+        let (_d, reg, k) = classify_difficulty_and_allocate_starts(100, 0.01, 95);
+        assert_eq!(reg, "easy");
+        assert_eq!(k, 1);
+
+        // Small completely resolved genome (e.g. kleb_chrom 9x214kb) -> easy (1)
+        let (_d, reg, k) = classify_difficulty_and_allocate_starts(9, 0.111, 6);
+        assert_eq!(reg, "easy");
+        assert_eq!(k, 1);
+
+        // Flat / star / data-starved -> data_starved (1)
+        let (_d, reg, k) = classify_difficulty_and_allocate_starts(100, 0.70, 5);
+        assert_eq!(reg, "data_starved");
+        assert_eq!(k, 1);
+
+        // Moderate discordance + moderate resolvability -> intermediate (3)
+        let (_d, reg, k) = classify_difficulty_and_allocate_starts(100, 0.08, 40);
+        assert_eq!(reg, "intermediate");
+        assert_eq!(k, 3);
+
+        // Strong discordance + strong resolvability on N <= 600 -> intermediate (5)
+        let (_d, reg, k) = classify_difficulty_and_allocate_starts(116, 0.25, 60);
+        assert_eq!(reg, "intermediate");
+        assert_eq!(k, 5);
+
+        // Large supermatrix N = 1000 (> 600) -> capped at intermediate (3)
+        let (_d, reg, k) = classify_difficulty_and_allocate_starts(1000, 0.15, 500);
+        assert_eq!(reg, "intermediate");
+        assert_eq!(k, 3);
+
+        // Large tree N > 600 -> capped at intermediate (3)
+        let (_d, reg, k) = classify_difficulty_and_allocate_starts(5000, 0.30, 1500);
+        assert_eq!(reg, "intermediate");
+        assert_eq!(k, 3);
+    }
+
+    #[test]
+    fn test_kh_paired_test_and_early_stop() {
+        // Identical trees -> delta = 0, early stop triggers
+        let prev = vec![-1.0, -2.0, -3.0, -4.0];
+        let w = vec![10.0, 20.0, 30.0, 40.0];
+        let r0 = kh_paired_test(&prev, &prev, &w);
+        assert!((r0.delta_ll - 0.0).abs() < 1e-12);
+        assert!(should_kh_early_stop(&prev, &prev, &w, 100.0, false));
+
+        // Tiny noisy change with large opposing variance -> z < 1.0 -> stop
+        let noisy = vec![-0.9, -2.1, -2.95, -4.02];
+        let r_noisy = kh_paired_test(&prev, &noisy, &w);
+        assert!(r_noisy.z_score < 1.0);
+        assert!(should_kh_early_stop(&prev, &noisy, &w, 100.0, false));
+
+        // Consistent strong improvement across all patterns -> z >> 1.25 -> continue
+        let better = vec![-0.5, -1.5, -2.5, -3.5];
+        let r_bet = kh_paired_test(&prev, &better, &w);
+        assert!(r_bet.delta_ll > 40.0);
+        assert!(r_bet.z_score > 10.0);
+        assert!(!should_kh_early_stop(&prev, &better, &w, 100.0, true));
     }
 }

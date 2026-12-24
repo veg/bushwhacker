@@ -1,6 +1,6 @@
 [package]
 name = "bushwhacker"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 authors = ["Sergei L. Kosakovsky Pond <spond@temple.edu>"]
 description = "BUSHWHACKER: Bipartition Unification, Shunt Hunting, & Weighted Hub Aggregation via Combinadic Kolmogorov Entropy Reduction"

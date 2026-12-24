@@ -20,11 +20,11 @@
       "sha256": "0365e506237dfab4266a25cce178b9b782f8239fda97837b34fd837d5c823fd8"
     },
     "Cargo.lock": {
-      "sha256": "3051f793d931c2bbec5ab792c912fcbebc881f14acb3e62847b6a44000070e12",
+      "sha256": "61e44eb7ea76fd5870be665fc150b9835afe64500b0836654478d1b7ed18cea6",
       "bytes": 5748
     },
     "Cargo.toml": {
-      "sha256": "e5e31c4f42e8c1d0b58a19e61a1c1cdb52a29a9e7e653b8b16f7b36640597371",
+      "sha256": "11413723ad8c4e5ee5906a80f86935ca96fb508fc739abacec2266b6ad699958",
       "bytes": 869
     },
     "DATA_SOURCES.md": {
@@ -36,8 +36,8 @@
       "sha256": "2541240f6ae94575d0c5cc5cd3f64c43876145208094f27be595f8737e63d61f"
     },
     "README.md": {
-      "sha256": "72e3db91711a0ba9d73c2a89f901fc0227a6c5e19f41d01aa876d24693d68703",
-      "bytes": 21593
+      "sha256": "fa4a0c21d257518c3f4f5242c3887145b53122aa2aef621b952a8a94350589fc",
+      "bytes": 23692
     },
     "data/DATA_MANIFEST.json": {
       "bytes": 26471,
@@ -592,7 +592,7 @@
       "sha256": "39229d97c6a9e745999b13ccd76edd7515ba98fce47002aa2fa0eae66a230674"
     },
     "docs/pkg/package.json": {
-      "sha256": "b15e74c2f5c045bb9cbe23ee8e81338dcab6daf72ec8525b2bbab7785a5b33df",
+      "sha256": "f8448501553ace6d13cdca6be577bd26c03bc5ef0e1437a92f379eae4a32549a",
       "bytes": 593
     },
     "docs/worker.js": {
@@ -2092,32 +2092,32 @@
       "sha256": "3aed7e298fcaf805e091db650cb154c010c1794c48567ff6b63a0a0ee11cd121"
     },
     "src/discrete.rs": {
-      "sha256": "6746af194b87d5227aa2f8025953ee05ad5955e9c95c990652028dda6cb40f09",
-      "bytes": 207353
+      "sha256": "42f3b9e8a98478c4bc96202032f498b2c2a623fcf67ac38116a295dbf827293c",
+      "bytes": 217723
     },
     "src/lib.rs": {
-      "sha256": "2eb1f5a9719f8810593f71d0d20be2a9750be6d735f6ccca2fb4f91d657876fe",
-      "bytes": 457353
+      "sha256": "f2756b2b882443414f23cc93ed605eeba8d28cf38c72215fdb7e40e22268793d",
+      "bytes": 480663
     },
     "src/main.rs": {
-      "sha256": "c30d5894cdd6aa4d073ef1047842edf29ddb7e9383f56b193e2c1c5a77c53ba5",
-      "bytes": 48440
+      "sha256": "4f37cccfaf15e3409016da6ebaccf88be9b805dcb70cd588c362c171c13086c5",
+      "bytes": 50427
     },
     "src/multistart.rs": {
-      "sha256": "2a3ca8c82d5842edbfcbd6e5b940c0d0670da450fdf148a8ce52a21886d24f40",
-      "bytes": 22911
+      "sha256": "0d78acb6638a469f89803f3eda05df93df5ae0eccba7542753965e556ff2d4e9",
+      "bytes": 34497
     },
     "src/nt_gtr.rs": {
-      "sha256": "78204e26143afceb3a3435ddb6da127515c76e981954fc991e5296560da90e1d",
-      "bytes": 110213
+      "sha256": "4606fdb380198134a5c3151ac723ae8df299d746da848ec65d0995efd4b2ca57",
+      "bytes": 117605
     },
     "src/protein.rs": {
-      "sha256": "ed4cbd12bbcb8d0d2b67ad2b15af21b67a29e6cdb688710fb4994cd168aa5d6a",
-      "bytes": 255338
+      "sha256": "ad9ad9071d9b512b48abe9d038b6edf1000466d7e4c9a769899bd332a88912fc",
+      "bytes": 272337
     },
     "src/squint.rs": {
-      "sha256": "e340b9e2f4b9837630779347a9a1f68dfa5eb24f2081a6f4eeec420b4895e288",
-      "bytes": 134490
+      "sha256": "2874046b4258eed054b60199aa83b1aeb5bfab6071c6682e0207865e893bd944",
+      "bytes": 134649
     }
   }
 }
